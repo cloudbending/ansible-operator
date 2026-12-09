@@ -2248,13 +2248,13 @@ mod container_tests {
 
     /// Proxy image this test boots: the **first-party** minimal static sshd from `Containerfile.sshd`,
     /// so this test is that image's conformance gate. A local `--ignored` run needs it built first:
-    ///   podman build -f Containerfile.sshd -t ghcr.io/webd97/ansible-operator-sshd:10.4p1-1 .
+    ///   podman build -f Containerfile.sshd -t ghcr.io/cloudbending/ansible-operator-sshd:10.4p1-1 .
     ///   cargo test managed_ssh::container_tests -- --ignored --nocapture
     /// Override `MANAGED_SSH_TEST_IMAGE`/`MANAGED_SSH_TEST_TAG` to test a candidate build (e.g. an
     /// OpenSSH-bump PR) — a local-only image is used as-is (testcontainers only pulls on a 404).
     fn proxy_image() -> String {
         std::env::var("MANAGED_SSH_TEST_IMAGE")
-            .unwrap_or_else(|_| "ghcr.io/webd97/ansible-operator-sshd".to_string())
+            .unwrap_or_else(|_| "ghcr.io/cloudbending/ansible-operator-sshd".to_string())
     }
     fn proxy_tag() -> String {
         std::env::var("MANAGED_SSH_TEST_TAG").unwrap_or_else(|_| "10.4p1-1".to_string())

@@ -16,7 +16,7 @@ crds:
 replicaCount: 1
 
 image:
-  repository: ghcr.io/webd97/ansible-operator
+  repository: ghcr.io/cloudbending/ansible-operator
   pullPolicy: IfNotPresent
   # Overrides the image tag whose default is the chart appVersion.
   tag: ""

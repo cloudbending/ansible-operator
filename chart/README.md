@@ -1,6 +1,6 @@
 # ansible-operator Helm chart
 
-The [Ansible Operator Guide](https://webd97.github.io/ansible-operator/cluster-operators/deployment.html)
+The [Ansible Operator Guide](https://cloudbending.github.io/ansible-operator/cluster-operators/deployment.html)
 covers deploying and securing the operator in more depth than this page.
 
 ## Install
@@ -9,7 +9,7 @@ Install a released chart from GHCR:
 
 ```sh
 helm install --create-namespace -n ansible-system ansible-operator \
-  oci://ghcr.io/webd97/charts/ansible-operator \
+  oci://ghcr.io/cloudbending/charts/ansible-operator \
   --version <version>
 ```
 

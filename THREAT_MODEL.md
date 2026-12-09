@@ -453,7 +453,7 @@ filesystems, secrets mounted on that node, and reach the API server as the node.
 
 **T-ESC-5 — Supply-chain: proxy image compromise.**
 The proxy image is pulled into a **node-root** pod.
-- *Mitigation:* the image is a **first-party** one (`ghcr.io/webd97/ansible-operator-sshd`) — a minimal
+- *Mitigation:* the image is a **first-party** one (`ghcr.io/cloudbending/ansible-operator-sshd`) — a minimal
   `FROM scratch`, statically-linked OpenSSH `sshd` built from `Containerfile.sshd`, with only sshd, its
   libexec workers, busybox (`sh`/`nsenter`) and the privsep user/dir. Built `--without-openssl`
   (the operator is ed25519-only), so no OpenSSL/PAM in the node-root surface, from a

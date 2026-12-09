@@ -104,7 +104,7 @@ More examples live under [`examples/v1beta1/`](examples/v1beta1/).
 
 ## Documentation
 
-The [Ansible Operator Guide](https://webd97.github.io/ansible-operator/) covers writing plans and
+The [Ansible Operator Guide](https://cloudbending.github.io/ansible-operator/) covers writing plans and
 inventories, scheduling, results and troubleshooting, and installing and securing the operator. It
 documents the latest release; its source is under [`docs/`](docs/).
 
@@ -115,7 +115,7 @@ GHCR:
 
 ```sh
 helm install --create-namespace -n ansible-system ansible-operator \
-  oci://ghcr.io/webd97/charts/ansible-operator \
+  oci://ghcr.io/cloudbending/charts/ansible-operator \
   --version <version>
 ```
 
