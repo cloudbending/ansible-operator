@@ -1,0 +1,12 @@
+# This namespace may reach only the first worker.
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: NodeAccessPolicy
+metadata:
+  name: ($namespace)
+spec:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ($namespace)
+  nodeSelector:
+    matchExpressions:
+      - { key: kubernetes.io/hostname, operator: In, values: [ansible-e2e-worker] }

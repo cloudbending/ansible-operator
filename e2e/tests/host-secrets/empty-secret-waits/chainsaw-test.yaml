@@ -1,0 +1,61 @@
+# A Secret with no keys is not produced yet: its host waits, and nothing is mounted for it.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: empty-secret-waits
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: one Secret is empty
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: secret-worker2-empty.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                files:
+                  - name: nodeconf
+                    waitingHosts: [ansible-e2e-worker2]
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+        - script:
+            content: |
+              set -eu
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+              # The empty Secret is not in the Job at all: the kubelet would read a projection with
+              # no `items` as "every key", and put them at the volume root.
+              names="$(kubectl get jobs -n "$NAMESPACE" -o jsonpath='{.items[*].spec.template.spec.volumes[*].projected.sources[*].secret.name}')"
+              echo "mounted Secrets: $names"
+              if echo "$names" | grep -qw conf-worker2; then echo "must not be mounted: conf-worker2" >&2; exit 1; fi
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
+    - name: the Secret is filled in
+      try:
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                hostsStatus:
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "False"
+        - script:
+            content: |
+              set -eu
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/app.conf)" = "token = worker2"
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

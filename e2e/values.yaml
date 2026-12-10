@@ -1,0 +1,7 @@
+# Helm values for the operator under test. The image comes from the command line (`bin/up`).
+watchNamespaces: [e2e-smoke, e2e-host-secrets, e2e-host-secrets-clamped]
+runs:
+  # Short, so a stuck run fails the test instead of holding it for the chart's two hours.
+  startTimeoutSeconds: 180
+  defaultActiveDeadlineSeconds: 600
+  maxActiveDeadlineSeconds: 900

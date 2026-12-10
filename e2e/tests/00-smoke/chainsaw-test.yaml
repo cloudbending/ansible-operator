@@ -1,0 +1,34 @@
+# The operator is up and a plain plan converges on both workers.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: smoke
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-smoke
+  steps:
+    - name: a plan without hostSecrets converges
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../common/inventory.yaml }
+        - apply: { file: ../../common/policy.yaml }
+        - apply: { file: plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: smoke }
+              status:
+                phase: Succeeded
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+        - script:
+            content: |
+              set -eu
+              test "$(node-exec ansible-e2e-worker cat /etc/e2e/smoke)" = smoke
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/smoke)" = smoke
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

@@ -730,6 +730,11 @@ This design is **only** as strong as the environment it runs in. The following a
 
 Any change touching these paths should re-verify the corresponding unit tests and this list.
 
+INV-3b and INV-10 are also checked against a real cluster by the end-to-end suite
+(`e2e/tests/host-secrets/`: `only-clamped-hosts-mounted`, `refused-selector`,
+`operator-owned-secrets-ignored`), which sees what the kubelet and the apiserver actually do with
+the Job and the Secrets. The two kinds of test cover different failures: keep both.
+
 ---
 
 ## 8. Operator privilege summary (blast radius)

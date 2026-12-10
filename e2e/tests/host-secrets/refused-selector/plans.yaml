@@ -1,0 +1,107 @@
+# Selectors the operator refuses (INV-10). Each one would otherwise widen what a plan can mount:
+# every Secret in the namespace, a Secret the operator itself owns, or a label term smuggled in
+# through a value.
+---
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: refused-empty
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels: {}
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.debug: { msg: never runs }
+---
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: refused-negative-only
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchExpressions:
+                - { key: app.kubernetes.io/part-of, operator: NotIn, values: [other] }
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.debug: { msg: never runs }
+---
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: refused-reserved-key
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels:
+                ansible.cloudbending.dev/run-id: anything
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.debug: { msg: never runs }
+---
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: refused-reserved-subdomain
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels:
+                e2e.plan.ansible.cloudbending.dev/some-plan: anything
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.debug: { msg: never runs }
+---
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: refused-injected-value
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels:
+                app.kubernetes.io/part-of: "e2e,ansible.cloudbending.dev/run-id"
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.debug: { msg: never runs }
