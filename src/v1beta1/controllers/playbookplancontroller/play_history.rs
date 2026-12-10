@@ -63,6 +63,10 @@ pub struct PlayRef<'a> {
     pub attempt: u32,
     pub retry_generation: u32,
     pub inventory: &'a [ResolvedHosts],
+    /// Per targeted host, the digest of its `hostSecrets` data; `None` for a plan without any.
+    /// Deliberately not part of [`same_run_record`]: the preparation fingerprint already covers the
+    /// run's identity, and the digests are only read back once the run has finished.
+    pub host_file_digests: Option<&'a BTreeMap<String, String>>,
     pub triggered_slot: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
@@ -810,6 +814,7 @@ fn build_play(play: &PlayRef<'_>) -> Result<Play, ReconcileError> {
             // the version is already part of `play.hash`, so a second copy that could disagree
             // with it would describe a revision that never existed.
             provides_version: play.plan.provides_version().map(str::to_string),
+            host_file_digests: play.host_file_digests.cloned(),
             triggered_slot: play.triggered_slot,
             retry_generation: play.retry_generation,
         },
@@ -1143,6 +1148,7 @@ mod tests {
             attempt: 1,
             retry_generation: 0,
             inventory,
+            host_file_digests: None,
             triggered_slot: None,
         }
     }

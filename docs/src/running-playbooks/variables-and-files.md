@@ -90,9 +90,136 @@ template:
         name: some-configs        # each key of this Secret becomes a file under files/tls/
 ```
 
+### Per-host Secrets
+
+Some nodes need configuration of their own that no playbook can template: a token, a certificate
+issued for that machine, an enrollment key. When an external system writes it as one Secret per
+node, some time after the node joined, `hostSecrets` picks those Secrets up by label and hands each
+host only its own:
+
+```yaml
+template:
+  files:
+    - name: nodeconf
+      hostSecrets:
+        selector:
+          matchLabels:
+            app.kubernetes.io/part-of: node-config
+```
+
+The producer binds each Secret to a host with an annotation. The selector picks the candidates, and
+the annotation says which host a candidate belongs to:
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: anything-the-producer-likes
+  namespace: my-team
+  labels:
+    app.kubernetes.io/part-of: node-config
+  annotations:
+    ansible.cloudbending.dev/host: node-a
+data:
+  app.conf: ...
+```
+
+Each host's Secret is mounted under the host's name, so the playbook needs no naming convention of
+its own:
+
+```text
+/run/ansible-operator/files/nodeconf/<host>/<key>
+```
+
+```yaml
+- hosts: all
+  tasks:
+    - name: Install this node's configuration
+      ansible.builtin.copy:
+        src: "files/nodeconf/{{ inventory_hostname }}/app.conf"
+        dest: /etc/app/app.conf
+```
+
+The host name in the annotation is the inventory host name. For a
+[ClusterInventory](./cluster-nodes.md) that is the Node's `metadata.name`, and for a
+[StaticInventory](./external-hosts.md) it is the name exactly as written in the inventory. It is an
+annotation and not a label because label values stop at 63 characters and Node names do not.
+
+**What the selector may say.** Only Secrets in the plan's own namespace are considered. The selector
+needs at least one positive term: a non-empty `matchLabels`, or a `matchExpressions` entry with `In`
+or `Exists`. An empty selector, or one made only of `NotIn` and `DoesNotExist`, would pick up every
+Secret in the namespace and is refused. The version operators `Gt`, `Ge`, `Lt` and `Le` are refused
+too, since the API server cannot evaluate them for labels, and so is any label key in the
+`ansible.cloudbending.dev` domain (its subdomains included) or one that is not valid label syntax.
+Secrets that the operator itself created for a run, or that belong to a `PlaybookPlan`, are never
+picked up, whatever the selector says. A refused selector is reported on the plan like any other
+unusable `files` entry (see [The plan's inputs cannot be
+read](./results-and-troubleshooting.md#the-plans-inputs-cannot-be-read)) and starts no run.
+
+**Every Secret the selector picks has to carry the annotation.** A Secret that does not is listed
+under `unboundSecrets` in the plan's status rather than guessed at. Data that every host should get
+belongs in a plain [`secretRef`](#from-a-secret-1) entry.
+
+#### Hosts that wait
+
+A host without a Secret is not run. It waits, indefinitely, without using up an attempt, and the
+rest of the plan carries on: a new node does not fail its first run for want of data that is still
+on its way, and the plan does not stand still for it either. When the Secret appears, that host runs
+on its own. A plan can therefore be `Succeeded` while some hosts still wait. If *every* host waits,
+the plan reports `Pending` (`Delayed` for a `Recurring` plan) rather than `Succeeded`, since a wait
+is not convergence.
+
+The problems are per host and never stop the whole run:
+
+- a host has **no Secret yet**, or only one with no keys (`waitingHosts`);
+- a Secret has **no host annotation**, or names a host the plan does not target or may not reach
+  (`unboundSecrets`);
+- **two or more Secrets name the same host** (`conflictingHosts`): the operator will not guess which
+  is right, so the host does not run until one is removed;
+- a host whose name **cannot be a directory** name, such as one containing a `/` (`invalidHosts`).
+
+`status.files` lists the entries that have a problem, and only those. Each list shows at most the
+first 20 names, and the `HostSecretsWaiting` condition carries the full counts:
+
+```sh
+kubectl get playbookplan web -n my-team -o jsonpath='{.status.files}'
+kubectl get playbookplan web -n my-team \
+  -o jsonpath='{.status.conditions[?(@.type=="HostSecretsWaiting")].message}'
+```
+
+When every host of every entry has exactly one Secret, `status.files` is absent and the condition is
+`False`. A plan without a `hostSecrets` entry has neither.
+
+#### What a producer has to do
+
+Create each Secret **complete, in one step**. The operator cannot tell a half-written Secret from a
+finished one. A Secret with no keys at all counts as not produced yet, and its host waits like one
+with no Secret. One that is created with some keys and extended afterwards causes one run with
+partial data, followed by a second run of that host once the data changes.
+
+A Node that is deleted and re-registered under the same name is treated as a new machine and runs
+again (see [Scheduling and modes](./scheduling-and-modes.md#drift-detection)), and it is handed
+whatever Secret is bound to that name. Where the data is specific to the machine, replace the Secret
+before the new Node joins.
+
+#### Files, modes and isolation
+
+The files are mode `0400`, readable by root only, unless the plan sets
+`securityContext.runAsNonRoot` or a `runAsUser` above 0, in which case they are `0444` (a
+`secretRef` entry is `0644`). An image that runs as a non-root user has to set one of those two
+fields, as it does for [SSH keys](./playbook-plans.md#running-as-a-non-root-user).
+
+Only the Secrets of the hosts a run targets are mounted into it, so a run across a large fleet puts
+that many Secrets into one pod: the Job object grows with them, and the files live in memory (tmpfs)
+on the Node that runs the pod. Keep each Secret small.
+
+Everything mounted is visible to the whole run's pod. There is one playbook, and the playbook
+decides what reaches which node. `hostSecrets` keeps the data of hosts a run does *not* target out
+of its pod; it does not keep one targeted host's data from a task that runs on another.
+
 ### From another Kubernetes volume
 
-Any entry that is **not** a `secretRef` is passed through as a raw Kubernetes
+Any entry that is neither a `secretRef` nor a `hostSecrets` is passed through as a raw Kubernetes
 [Volume](https://kubernetes.io/docs/concepts/storage/volumes/): whatever fields you put next to
 `name` are interpreted as a volume source. This makes larger, non-secret blobs available without
 rebaking them into your Ansible `image`. The main use is an

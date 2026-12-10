@@ -108,6 +108,16 @@ pub struct PlaySpec {
     #[serde(default)]
     pub provides_version: Option<String>,
 
+    /// For each targeted host, the digest of the `hostSecrets` data this run was prepared with.
+    /// Folded into the host's `lastAppliedFilesDigest` when the run succeeds on it, which is why it
+    /// is taken from the record and not from the data as it reads then: data that changed between
+    /// preparation and pod start is not what was applied, so the host runs once more.
+    ///
+    /// Absent for a plan without `hostSecrets`, so existing records and the `self == oldSelf` rule
+    /// are unaffected.
+    #[serde(default)]
+    pub host_file_digests: Option<BTreeMap<String, String>>,
+
     /// Start of the schedule slot consumed by this run. Unscheduled runs leave this absent. Keeping
     /// it in the immutable run record lets restart recovery distinguish this run's slot from a later
     /// slot that becomes due while the operator is unavailable.
@@ -315,6 +325,24 @@ mod tests {
         let back: PlayStatus = serde_json::from_value(json).unwrap();
         assert_eq!(back.recap, status.recap);
         assert_eq!(back.hosts["node-1"].outcome, HostOutcome::Succeeded);
+    }
+
+    /// A record written before `hostFileDigests` existed still decodes, and a plan without
+    /// `hostSecrets` does not write the field, so the immutable spec of its records is unchanged.
+    #[test]
+    fn a_play_without_host_file_digests_still_decodes() {
+        let spec: PlaySpec = serde_json::from_value(serde_json::json!({
+            "playbookPlan": "web",
+            "playbookPlanUid": "uid",
+            "executionHash": "1",
+            "runId": "run",
+            "preparationFingerprint": "fp",
+            "runNumber": 1,
+            "attempt": 1,
+            "inventory": []
+        }))
+        .unwrap();
+        assert_eq!(spec.host_file_digests, None);
     }
 
     #[test]

@@ -60,6 +60,9 @@ the `Play` as bounded run history.
 - [x] **Secrets as variables** — Kubernetes Secrets can be mounted as Ansible variables.
 - [x] **Volumes as files** — use [image volumes](https://kubernetes.io/docs/tasks/configure-pod-container/image-volumes/)
   to make blobs (binaries, archives) available at runtime without rebuilding the runtime image.\*
+- [x] **Per-host Secrets** — `hostSecrets` picks up one Secret per node by label and mounts each at
+  `files/<entry>/<host>/`; a node whose Secret has not arrived yet waits instead of failing, and a
+  changed Secret re-applies the playbook to that node alone.
 
 \* Image volumes are a comparatively new Kubernetes feature and are not yet supported by every
 container runtime.

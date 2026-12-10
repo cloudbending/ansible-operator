@@ -93,7 +93,10 @@ use kube::{
         watcher,
     },
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tracing::{debug, error, info, warn};
 
 use crate::v1beta1::{
@@ -119,8 +122,8 @@ use crate::{
         playbookplancontroller::{
             callback_output, departed_hosts,
             execution_evaluator::{self, find_hosts_owing_slot, find_outdated_hosts},
-            job_builder, mappers, node_access, node_labels, node_readiness, node_recreation,
-            play_history, status,
+            host_secrets, job_builder, mappers, node_access, node_labels, node_readiness,
+            node_recreation, play_history, status,
         },
     },
 };
@@ -280,6 +283,10 @@ struct RunContext<'a> {
     /// than recomputed here so the value a fresh run records is provably the same one a resume
     /// is later judged against.
     preparation_fingerprint: &'a str,
+    /// The plan's `hostSecrets` entries resolved for this tick, `None` for a plan with none. Part of
+    /// what the fingerprint vouches for: the Job's projected volume is built from it, restricted to
+    /// `run_groups`.
+    host_secrets: Option<&'a host_secrets::HostSecretBindings>,
     triggered_slot: Option<DateTime<FixedOffset>>,
 }
 
@@ -922,6 +929,7 @@ async fn reconcile(
                 finished,
                 status,
                 provides_version,
+                host_file_digests,
                 started_at: run_started_at,
                 inventory: run_inventory,
                 surviving,
@@ -938,6 +946,7 @@ async fn reconcile(
                         provides_version: provides_version.as_deref(),
                         started_at: run_started_at,
                         inventory: &run_inventory,
+                        host_file_digests: host_file_digests.as_ref(),
                     },
                     &status,
                     &context.nodes,
@@ -1174,7 +1183,46 @@ async fn reconcile(
         );
     }
 
-    resource_status.eligible_hosts = flatten_hosts(&target_groups);
+    // The plan's per-host Secrets, read live and bound to the hosts the clamp left. After the clamp
+    // and before anything is rendered (INV-3), and from the clamped groups only: a Node a
+    // NodeAccessPolicy refused is not an inventory host here, so a Secret naming it binds nothing.
+    // A failed read stops the tick like a failed read of any other input, before any `Play`, Lease
+    // or proxy pod, and leaves the previous `status.files` standing.
+    let host_secret_bindings =
+        match resolve_host_secret_bindings(&object, &secrets_api, &target_groups).await {
+            Ok(bindings) => bindings,
+            Err(error) => {
+                let reported = report_desired_input_error(
+                    &context,
+                    &object,
+                    &api,
+                    run_in_hand,
+                    &mut resource_status,
+                    &error,
+                    InputFailure {
+                        summary: format!("cannot list host Secrets: {}", summary_error(&error)),
+                        detail: error.to_string(),
+                    },
+                )
+                .await?;
+                return conclude_input_error(namespace, name, error, reported, &resource_status);
+            }
+        };
+    let hosts_awaiting_secrets = host_secret_bindings
+        .as_ref()
+        .map(host_secrets::HostSecretBindings::excluded_hosts)
+        .unwrap_or_default();
+
+    // The one place hosts are held back for their Secrets, and only from `eligibleHosts` — never
+    // from `target_groups`. The groups feed the execution hash (inventory variables), the
+    // `spec.provides` Node labels and the rebuild of a recovered run, none of which a missing Secret
+    // may move; everything that decides who runs reads `eligibleHosts`.
+    resource_status.eligible_hosts =
+        eligible_hosts_without(flatten_hosts(&target_groups), &hosts_awaiting_secrets);
+    resource_status.files = host_secret_bindings
+        .as_ref()
+        .and_then(host_secrets::HostSecretBindings::status);
+    status::set_host_secrets_waiting_condition(&mut resource_status, host_secret_bindings.as_ref());
 
     // A host whose Node has been replaced since the claim was stamped has applied nothing: the
     // record is keyed by name, and the name is all the fresh machine inherits. Dropped here, before
@@ -1218,6 +1266,11 @@ async fn reconcile(
             ),
         }
     }
+
+    // Each host's current data digest, settled here so that `find_outdated_hosts` below, and the
+    // Node watch on the next tick, read one record. Only hosts that already have an entry: a host
+    // without one is owed a run anyway.
+    sync_files_digests(&mut resource_status, host_secret_bindings.as_ref());
 
     // Inventory-author group variables are part of the execution hash (a change re-applies the
     // playbook to otherwise-current hosts). Keyed by group name; groups without variables
@@ -1446,7 +1499,8 @@ async fn reconcile(
     // so it has no cluster state to fail against and nothing to hold a recovered run open for.
     // Computed once and used for both jobs it has: recording a fresh run's fingerprint, and
     // judging whether a recovered one's still matches.
-    let live_preparation_fingerprint = preparation_fingerprint(&object, &run_groups)?;
+    let live_preparation_fingerprint =
+        preparation_fingerprint(&object, &run_groups, host_secret_bindings.as_ref())?;
 
     let base_run = RunContext {
         namespace,
@@ -1454,6 +1508,7 @@ async fn reconcile(
         execution_hash,
         run_groups: &run_groups,
         preparation_fingerprint: &live_preparation_fingerprint,
+        host_secrets: host_secret_bindings.as_ref(),
         triggered_slot: None,
     };
 
@@ -1478,8 +1533,13 @@ async fn reconcile(
         // Everything this run is resumed with comes from its own record rather than from this
         // tick's target set — the groups the Job blueprint is rebuilt from as much as the
         // fingerprint they are judged by. See `rebuild_prepared_inputs`.
-        let prepared =
-            rebuild_prepared_inputs(&object, &target_groups, &execution_hash, &unlaunched)?;
+        let prepared = rebuild_prepared_inputs(
+            &object,
+            &target_groups,
+            &execution_hash,
+            &unlaunched,
+            host_secret_bindings.as_ref(),
+        )?;
         match decide_unlaunched_action(
             &unlaunched.phase,
             prepared.unchanged,
@@ -1513,6 +1573,7 @@ async fn reconcile(
                     &api,
                     &unlaunched.run,
                     resume_with,
+                    host_secret_bindings.as_ref(),
                     &mut resource_status,
                 )
                 .await;
@@ -1716,11 +1777,10 @@ async fn reconcile(
                     // don't start another — sleep until the next slot instead. Without this a run
                     // that finishes inside its own grace window is immediately re-triggered.
                     if let Some(schedule) = scheduling_configuration.schedule.as_ref()
-                        && let Some(next) =
-                            forecast_next_run(schedule, now(), Some(chrono::Duration::seconds(-5)))
+                        && let Some((requeue, next)) = after_taken_window(schedule, now())
                     {
-                        requeue_after = (next - now()).to_std().unwrap_or_default();
-                        resource_status.next_run = Some(next.fixed_offset());
+                        requeue_after = requeue;
+                        resource_status.next_run = Some(next);
                     }
                 } else {
                     if let Some(schedule) = scheduling_configuration.schedule.as_ref()
@@ -1772,7 +1832,12 @@ async fn reconcile(
         scheduling_configuration.schedule.as_ref(),
         object.spec.suspend,
         !hosts_to_trigger.is_empty(),
-        HostResolution::of(&all_hosts, &excluded_nodes, &dependencies),
+        HostResolution::of(
+            &all_hosts,
+            hosts_awaiting_secrets.len(),
+            &excluded_nodes,
+            &dependencies,
+        ),
         now(),
         &mut resource_status,
     ) {
@@ -2331,6 +2396,25 @@ async fn schedule_window_already_taken(
     ))
 }
 
+/// What a plan whose open schedule window is already taken reports and waits for: the next slot as
+/// `nextRun`, and a requeue that lands on it. Nothing else changes — the phase stays the verdict the
+/// last run left, since nothing here ran.
+///
+/// Its own function so the state it produces is pinned: a `OneShot` plan whose host was made
+/// outdated by a `hostSecrets` data change after it succeeded in the current window lands here
+/// (`window_taken_by_a_record` does not consult digests), and the host runs in the next window.
+/// `nextRun` and the requeue are the only things that say so.
+fn after_taken_window<Tz: TimeZone>(
+    schedule: &Schedule,
+    now: DateTime<Tz>,
+) -> Option<(std::time::Duration, DateTime<FixedOffset>)> {
+    let next = forecast_next_run(schedule, now.clone(), Some(chrono::Duration::seconds(-5)))?;
+    Some((
+        (next.clone() - now).to_std().unwrap_or_default(),
+        next.fixed_offset(),
+    ))
+}
+
 /// Whether this schedule window has nothing left for a run to do, judged from the plan's own
 /// records: one of its runs is still going, its failed runs have spent the execution's attempt
 /// budget, or every host still waiting on a run has already had one succeed on it this window.
@@ -2495,9 +2579,9 @@ fn validate_file_entries(plan: &PlaybookPlan) -> Result<(), ReconcileError> {
     let files = plan.spec.template.files.as_deref().unwrap_or_default();
 
     for name in files.iter().map(|source| match source {
-        v1beta1::FilesSource::Secret { name, .. } | v1beta1::FilesSource::Other { name, .. } => {
-            name
-        }
+        v1beta1::FilesSource::Secret { name, .. }
+        | v1beta1::FilesSource::HostSecrets { name, .. }
+        | v1beta1::FilesSource::Other { name, .. } => name,
     }) {
         let invalid = |reason| {
             Err(ReconcileError::InvalidFileEntry {
@@ -2525,15 +2609,42 @@ fn validate_file_entries(plan: &PlaybookPlan) -> Result<(), ReconcileError> {
         }
     }
 
-    for (source, extracted) in files.iter().zip(job_builder::extract_file_volumes(plan)) {
+    // `extract_file_volumes` leaves `hostSecrets` entries out, so they are left out of the pairing
+    // too: zipping the full list against it would read every entry after one against the wrong
+    // volume.
+    for source in files {
+        if let v1beta1::FilesSource::HostSecrets {
+            name,
+            host_secrets,
+            extra,
+        } = source
+        {
+            validate_host_secrets_entry(name, host_secrets, extra)?;
+        }
+    }
+    for (source, extracted) in files
+        .iter()
+        .filter(|source| !matches!(source, v1beta1::FilesSource::HostSecrets { .. }))
+        .zip(job_builder::extract_file_volumes(plan))
+    {
         let name = match source {
             v1beta1::FilesSource::Secret { name, .. }
+            | v1beta1::FilesSource::HostSecrets { name, .. }
             | v1beta1::FilesSource::Other { name, .. } => name,
         };
         let invalid = |reason| ReconcileError::InvalidFileEntry {
             name: name.clone(),
             reason,
         };
+        // A `hostSecrets` entry that did not decode lands in `Other`, and the generic "unrecognized
+        // volume" message would send its author looking for a volume type.
+        if let v1beta1::FilesSource::Other { extra, .. } = source
+            && extra.contains_key("hostSecrets")
+        {
+            return Err(invalid(
+                "hostSecrets could not be read: it needs exactly one 'selector' with matchLabels/matchExpressions",
+            ));
+        }
         let (_, volume) = extracted
             .map_err(|_| invalid("its fields cannot be decoded as a Kubernetes volume"))?;
         let usable = job_builder::file_volume_is_usable(source, &volume)
@@ -2552,6 +2663,44 @@ fn validate_file_entries(plan: &PlaybookPlan) -> Result<(), ReconcileError> {
         }
     }
 
+    Ok(())
+}
+
+/// Checks one `hostSecrets` entry: nothing may sit beside it, nothing may be unrecognized inside
+/// it, the selector has to pass [`host_secrets::to_label_selector`], and the volume the operator
+/// will build from it has to be one the `files` allowlist permits (INV-9, as defense in depth: the
+/// volume is built from typed fields, so this can only fail if the builder is changed).
+fn validate_host_secrets_entry(
+    name: &str,
+    source: &v1beta1::HostSecretsSource,
+    extra: &BTreeMap<String, serde_json::Value>,
+) -> Result<(), ReconcileError> {
+    let invalid = |reason| ReconcileError::InvalidFileEntry {
+        name: name.to_string(),
+        reason,
+    };
+    if !extra.is_empty() {
+        return Err(invalid(
+            "hostSecrets cannot be combined with another source",
+        ));
+    }
+    if !source.extra.is_empty() {
+        return Err(invalid("hostSecrets has unrecognized fields"));
+    }
+    host_secrets::to_label_selector(&source.selector)
+        .map_err(|refusal| invalid(refusal.reason()))?;
+
+    let sample = host_secrets::projected_volume(
+        name,
+        &host_secrets::EntryBindings::default(),
+        &std::collections::BTreeSet::new(),
+        0o400,
+    );
+    let allowed = job_builder::file_volume_type_allowed(&sample)
+        .map_err(|_| invalid("its fields cannot be encoded as a Kubernetes volume"))?;
+    if !allowed {
+        return Err(invalid("its volume type is not allowed"));
+    }
     Ok(())
 }
 
@@ -2906,11 +3055,15 @@ fn phase_without_hosts(
     }
     match (resolution, mode) {
         (
-            HostResolution::ExcludedByPolicy(_) | HostResolution::WaitingForDependencies,
+            HostResolution::ExcludedByPolicy(_)
+            | HostResolution::WaitingForDependencies
+            | HostResolution::WaitingForHostSecrets(_),
             ExecutionMode::OneShot,
         ) => Phase::Pending,
         (
-            HostResolution::ExcludedByPolicy(_) | HostResolution::WaitingForDependencies,
+            HostResolution::ExcludedByPolicy(_)
+            | HostResolution::WaitingForDependencies
+            | HostResolution::WaitingForHostSecrets(_),
             ExecutionMode::Recurring,
         ) => Phase::Delayed,
         (HostResolution::Hosts | HostResolution::Nothing, _) => Phase::Succeeded,
@@ -2956,16 +3109,26 @@ enum HostResolution<'a> {
     /// No host, because the selected Nodes wait for another plan's `provides` label: a
     /// `ClusterInventory` leaves those out of `resolvedHosts` until the provider reaches them.
     WaitingForDependencies,
+    /// No runnable host, because this many of the plan's hosts wait for their `hostSecrets` Secret
+    /// (or have a problem with it). Reporting `Succeeded` here would read a wait as convergence.
+    WaitingForHostSecrets(usize),
 }
 
 impl<'a> HostResolution<'a> {
+    /// Precedence, highest first: `Hosts`, `WaitingForHostSecrets`, `ExcludedByPolicy`,
+    /// `WaitingForDependencies`, `Nothing`. Host Secrets rank above the policy because
+    /// `ExcludedByPolicy` says the policy removed *every* selected Node, which is false while hosts
+    /// are only waiting for a Secret.
     fn of(
         all_hosts: &[String],
+        awaiting_host_secrets: usize,
         excluded_nodes: &'a [String],
         dependencies: &[status::InventoryDependency],
     ) -> Self {
         if !all_hosts.is_empty() {
             Self::Hosts
+        } else if awaiting_host_secrets > 0 {
+            Self::WaitingForHostSecrets(awaiting_host_secrets)
         } else if !excluded_nodes.is_empty() {
             Self::ExcludedByPolicy(excluded_nodes)
         } else if dependencies
@@ -3030,6 +3193,12 @@ fn update_idle_status<Tz: TimeZone>(
         // `status::append_dependency_summary_clause`, later in the tick, adds how many wait.
         HostResolution::Nothing | HostResolution::WaitingForDependencies => {
             status.summary = Some("plan currently resolves to no hosts".to_string());
+            false
+        }
+        HostResolution::WaitingForHostSecrets(waiting) => {
+            status.summary = Some(format!(
+                "plan currently resolves to no runnable hosts: {waiting} host(s) waiting for host Secrets"
+            ));
             false
         }
         HostResolution::ExcludedByPolicy(nodes) => {
@@ -3158,14 +3327,19 @@ struct PreparedInputs {
 /// the groups it is actually applying to — an inventory edit, a relabelled node, a narrowed
 /// `NodeAccessPolicy`. A host *leaving* the run's set moves the fingerprint exactly as it did
 /// before, because the filter then yields a smaller group than the one the run recorded.
+///
+/// `host_secrets` is this tick's bindings, taken over the run's **recorded** hosts. A recorded host
+/// that has since lost its Secret, or whose Secret changed name or keys, moves the fingerprint, so
+/// the run is superseded rather than launched with a volume it was not prepared for.
 fn rebuild_prepared_inputs(
     plan: &PlaybookPlan,
     target_groups: &[ResolvedInventoryGroup],
     execution_hash: &ExecutionHash,
     unlaunched: &UnlaunchedRun,
+    host_secrets: Option<&host_secrets::HostSecretBindings>,
 ) -> Result<PreparedInputs, ReconcileError> {
     let groups = filter_groups_to_hosts(target_groups, &unlaunched.run.mirror.hosts);
-    let fingerprint = preparation_fingerprint(plan, &groups)?;
+    let fingerprint = preparation_fingerprint(plan, &groups, host_secrets)?;
     let unchanged = unlaunched.run.mirror.execution_hash == execution_hash.to_string()
         && fingerprint == unlaunched.preparation_fingerprint;
     Ok(PreparedInputs {
@@ -3392,9 +3566,16 @@ async fn resolve_unlaunched_before_inputs(
             // Its outcome and requeue hint are dropped deliberately: whichever way it went, a
             // suspended plan has nothing to start next, so there is nothing to come back promptly
             // for.
-            let _outcome =
-                resume_launching_run(context, object, api, &unlaunched.run, None, resource_status)
-                    .await?;
+            let _outcome = resume_launching_run(
+                context,
+                object,
+                api,
+                &unlaunched.run,
+                None,
+                None,
+                resource_status,
+            )
+            .await?;
             return Ok(false);
         }
         SuspendedUnlaunched::NotSuspended => {}
@@ -3597,6 +3778,7 @@ async fn try_start_run(
             // The recorded inventory — not `hosts_to_trigger` — is what every later step reads the
             // run's host set back from, so it is also what the initial host count is taken from.
             let inventory = flatten_hosts(run_groups);
+            let host_file_digests = run_file_digests(run.host_secrets, run_groups);
             let play = play_history::record_prepared(
                 &context.client,
                 run.namespace,
@@ -3610,6 +3792,7 @@ async fn try_start_run(
                     attempt,
                     retry_generation: resource_status.retry_generation,
                     inventory: &inventory,
+                    host_file_digests: host_file_digests.as_ref(),
                     triggered_slot: run.triggered_slot,
                 },
             )
@@ -3712,6 +3895,7 @@ async fn try_start_run(
         object,
         &active_run,
         run_groups,
+        run.host_secrets,
         v1beta1::PlayPhase::Starting,
         resource_status,
     )
@@ -3733,6 +3917,7 @@ async fn ensure_infra_and_launch(
     object: &PlaybookPlan,
     run: &RecordedRun,
     run_groups: &[ResolvedInventoryGroup],
+    host_secrets: Option<&host_secrets::HostSecretBindings>,
     unlaunched_phase: v1beta1::PlayPhase,
     resource_status: &mut PlaybookPlanStatus,
 ) -> Result<Option<std::time::Duration>, ReconcileError> {
@@ -3931,7 +4116,15 @@ async fn ensure_infra_and_launch(
     )
     .await?;
     let jobs_api = Api::<Job>::namespaced(context.client.clone(), namespace);
-    launch_recorded_job(&jobs_api, object, run, run_groups, context.job_deadlines).await?;
+    launch_recorded_job(
+        &jobs_api,
+        object,
+        run,
+        run_groups,
+        context.job_deadlines,
+        host_secrets,
+    )
+    .await?;
     play_history::record_running(
         &context.client,
         namespace,
@@ -4378,6 +4571,7 @@ async fn advance_active_run(
             provides_version: finished_play.spec.provides_version.as_deref(),
             started_at: play_prepared_at(&finished_play),
             inventory: &finished_play.spec.inventory,
+            host_file_digests: finished_play.spec.host_file_digests.as_ref(),
         },
         finished_status,
         &context.nodes,
@@ -4539,6 +4733,7 @@ fn finished_from_record(
             provides_version: play.spec.provides_version.as_deref(),
             started_at: play_prepared_at(play),
             inventory: &play.spec.inventory,
+            host_file_digests: play.spec.host_file_digests.as_ref(),
         },
         play_status,
         nodes,
@@ -4608,6 +4803,7 @@ async fn finalize_lost_run(
         &status::RunRecord {
             execution_hash: &run.execution_hash,
             provides_version: None,
+            host_file_digests: None,
             started_at: None,
             inventory: &[],
         },
@@ -4657,6 +4853,7 @@ async fn resume_launching_run(
     api: &Api<PlaybookPlan>,
     run: &RecordedRun,
     resume_with: Option<&[ResolvedInventoryGroup]>,
+    host_secrets: Option<&host_secrets::HostSecretBindings>,
     resource_status: &mut PlaybookPlanStatus,
 ) -> Result<(JobPresenceAction, Option<std::time::Duration>), ReconcileError> {
     let (namespace, name) = namespace_and_name(object)?;
@@ -4702,6 +4899,7 @@ async fn resume_launching_run(
                     object,
                     run,
                     run_groups,
+                    host_secrets,
                     v1beta1::PlayPhase::Launching,
                     resource_status,
                 )
@@ -5131,7 +5329,11 @@ fn inventory_input_failure(error: &ReconcileError) -> InputFailure {
 /// `Ready` condition besides.
 fn summary_error(error: &ReconcileError) -> String {
     match error {
-        ReconcileError::KubeError(kube::Error::Api(status)) => api_error_summary(status),
+        ReconcileError::KubeError(kube::Error::Api(status))
+        | ReconcileError::HostSecretsUnavailable(kube::Error::Api(status)) => {
+            api_error_summary(status)
+        }
+        ReconcileError::HostSecretsUnavailable(error) => error.to_string(),
         ReconcileError::RunNamesTaken { last, .. } => {
             format!("run names up to {last} are all held by other objects")
         }
@@ -5466,9 +5668,16 @@ async fn handle_unlaunched_input_error(
     // no inputs to converge against — this run may not launch, so all that is left for it is
     // adopting an existing Job or abandoning an absent one.
     if unlaunched.phase == v1beta1::PlayPhase::Launching {
-        let (action, _requeue) =
-            resume_launching_run(context, object, api, &unlaunched.run, None, resource_status)
-                .await?;
+        let (action, _requeue) = resume_launching_run(
+            context,
+            object,
+            api,
+            &unlaunched.run,
+            None,
+            None,
+            resource_status,
+        )
+        .await?;
         // Read off the action rather than inferred from the status: `Contested` also leaves the run
         // mirrored, so "is there still an `activeRun`?" would report a contested name as an adoption.
         match action {
@@ -5530,6 +5739,9 @@ fn input_error_supersedes_unlaunched(error: &ReconcileError) -> bool {
         | ReconcileError::AmbiguousHostCredentials { .. }
         | ReconcileError::SecretNotFound { .. } => true,
         ReconcileError::KubeError(_) | ReconcileError::PlanStatusUnconfirmed(_) => false,
+        // The same read as the Secrets a plan names, failing the same way: the apiserver is
+        // having a moment, and no edit clears it.
+        ReconcileError::HostSecretsUnavailable(_) => false,
         // Transient by construction, and the shortest-lived of them all: the inventory's own
         // controller is on its way to publishing the hosts for this generation, and the status
         // write that does it wakes this plan. Giving up a prepared run over a wait measured in
@@ -7204,6 +7416,7 @@ async fn recover_active_run(
                 finished: recorded_run_from_play(play)?,
                 status: Box::new(play_status.clone()),
                 provides_version: play.spec.provides_version.clone(),
+                host_file_digests: play.spec.host_file_digests.clone(),
                 started_at: play_prepared_at(play),
                 inventory: play.spec.inventory.clone(),
                 surviving: surviving.map(surviving_run_from_play).transpose()?,
@@ -7323,6 +7536,9 @@ enum RecoveredRun {
         /// status because that is the only copy that still describes the revision which ran. The
         /// live plan may already advertise the next one.
         provides_version: Option<String>,
+        /// The `hostSecrets` digests the finished run's record was prepared with, carried beside
+        /// the version for the same reason: only the run's own record says what was applied.
+        host_file_digests: Option<BTreeMap<String, String>>,
         /// When the finished run was prepared — its `Play`'s own `metadata.creationTimestamp`,
         /// stamped by the apiserver. Carried for the same reason as the version, and it matters
         /// more here: this record may have been written by a process that is long gone, so the
@@ -7557,14 +7773,30 @@ fn surviving_run_from_play(play: &Play) -> Result<Box<SurvivingRun>, ReconcileEr
     }))
 }
 
+/// Hashes everything an unlaunched run was prepared from: the plan spec, the resolved groups it
+/// applies to and — for a plan that has `hostSecrets` entries, and only then — which Secret each of
+/// its hosts is bound to and which keys it has.
+///
+/// The bindings are in because `job_builder::create_job_blueprint` names those Secrets in the Job's
+/// projected volume and is rebuilt from the fingerprinted inputs on resume. Contents are left out
+/// (a content-only change is not a different Job; it moves the host's digest), and so is every host
+/// outside `run_groups`. A plan without `hostSecrets` hashes exactly as it did before the feature
+/// existed, pinned by a test — otherwise an upgrade abandons every run still waiting on its locks.
 fn preparation_fingerprint(
     plan: &PlaybookPlan,
     run_groups: &[ResolvedInventoryGroup],
+    host_secrets: Option<&host_secrets::HostSecretBindings>,
 ) -> Result<String, ReconcileError> {
     let mut hasher = twox_hash::XxHash3_64::new();
     use std::hash::{Hash as _, Hasher as _};
     serde_json::to_string(&plan.spec)?.hash(&mut hasher);
     serde_json::to_string(run_groups)?.hash(&mut hasher);
+    if let Some(bindings) = host_secrets
+        && !job_builder::host_secret_entry_names(plan).is_empty()
+    {
+        serde_json::to_string(&bindings.fingerprint_input(&host_secrets::hosts_of(run_groups)))?
+            .hash(&mut hasher);
+    }
     Ok(format!("{:x}", hasher.finish()))
 }
 
@@ -7616,6 +7848,7 @@ async fn launch_recorded_job(
     run: &RecordedRun,
     run_groups: &[ResolvedInventoryGroup],
     job_deadlines: job_builder::JobDeadlines,
+    host_secrets: Option<&host_secrets::HostSecretBindings>,
 ) -> Result<(), ReconcileError> {
     let mut job = job_builder::create_job_blueprint(
         &run.execution_hash,
@@ -7624,6 +7857,7 @@ async fn launch_recorded_job(
         run_groups,
         object,
         job_deadlines,
+        host_secrets,
     )?;
     job_builder::correlate_job_to_play(&mut job, &run.mirror.play_uid);
     let selected = SelectedJob {
@@ -8302,6 +8536,131 @@ async fn patch_status(
         .await?)
 }
 
+/// Resolves the plan's `hostSecrets` entries against the hosts its clamped groups name: one live
+/// `List` per distinct selector, bound by [`host_secrets::bind_host_secrets`]. `None` for a plan
+/// without such an entry, which makes no extra API call.
+///
+/// **Live, not the reflector's cache,** for one reason: the names, annotations, keys and contents
+/// the binding, the digests and the waiting set are all decided from must be a single snapshot, and
+/// nothing may re-`get` a Secret by name afterwards. The Secret watch only decides whether to wake
+/// the plan.
+///
+/// `target_groups` is the **clamped** inventory (INV-3), so a host a `NodeAccessPolicy` refused is
+/// not one a Secret can be bound to, whatever its annotation says.
+async fn resolve_host_secret_bindings(
+    plan: &PlaybookPlan,
+    secrets_api: &Api<Secret>,
+    target_groups: &[ResolvedInventoryGroup],
+) -> Result<Option<host_secrets::HostSecretBindings>, ReconcileError> {
+    let entries: Vec<(&str, &v1beta1::HostSecretsSource)> = plan
+        .spec
+        .template
+        .files
+        .iter()
+        .flatten()
+        .filter_map(|source| match source {
+            v1beta1::FilesSource::HostSecrets {
+                name, host_secrets, ..
+            } => Some((name.as_str(), host_secrets)),
+            _ => None,
+        })
+        .collect();
+    if entries.is_empty() {
+        return Ok(None);
+    }
+
+    let inventory_hosts = host_secrets::hosts_of(target_groups);
+    // Entries with the same selector share one `List`.
+    let mut listed: BTreeMap<String, Vec<Secret>> = BTreeMap::new();
+    let mut resolved = Vec::with_capacity(entries.len());
+    for (name, source) in entries {
+        // Already validated before the inventory was read; checked again because this string goes
+        // to the apiserver and the check is the whole of INV-10's selector rule.
+        let selector = host_secrets::to_label_selector(&source.selector).map_err(|refusal| {
+            ReconcileError::InvalidFileEntry {
+                name: name.to_string(),
+                reason: refusal.reason(),
+            }
+        })?;
+        if !listed.contains_key(&selector) {
+            let found = secrets_api
+                .list(&ListParams::default().labels(&selector))
+                .await
+                .map_err(ReconcileError::HostSecretsUnavailable)?;
+            listed.insert(selector.clone(), found.items);
+        }
+        resolved.push(host_secrets::bind_host_secrets(
+            name,
+            &listed[&selector],
+            &inventory_hosts,
+        ));
+    }
+    Ok(Some(host_secrets::HostSecretBindings::new(resolved)))
+}
+
+/// `eligibleHosts` without the hosts held back for their Secrets. Groups are kept, possibly with no
+/// host left: an empty group changes nothing for [`distinct_hosts`](v1beta1::distinct_hosts) and the
+/// record still says which groups the plan resolved to.
+fn eligible_hosts_without(
+    mut groups: Vec<ResolvedHosts>,
+    excluded: &BTreeSet<String>,
+) -> Vec<ResolvedHosts> {
+    if !excluded.is_empty() {
+        for group in &mut groups {
+            group.hosts.retain(|host| !excluded.contains(host));
+        }
+    }
+    groups
+}
+
+/// Writes each host's current `hostSecrets` digest into its `hostsStatus` entry, and only when it
+/// differs, so a settled plan changes nothing.
+///
+/// Only hosts that already have an entry, and only bound ones: a host without an entry is owed a run
+/// anyway, and a waiting or problem host keeps what it had — its Secret may be back before anything
+/// else changes, and `OneShot` re-runs exactly the hosts whose data moved. A plan with no
+/// `hostSecrets` entry clears every digest instead, which is what stops dropping the entry from
+/// re-running a converged fleet (see `execution_evaluator::host_needs_apply`).
+fn sync_files_digests(
+    status: &mut PlaybookPlanStatus,
+    bindings: Option<&host_secrets::HostSecretBindings>,
+) {
+    let Some(hosts_status) = status.hosts_status.as_mut() else {
+        return;
+    };
+    for (host, entry) in hosts_status.iter_mut() {
+        match bindings {
+            None => {
+                if entry.files_digest.is_some() {
+                    entry.files_digest = None;
+                }
+            }
+            Some(bindings) => {
+                if let Some(digest) = bindings.digest(host)
+                    && entry.files_digest.as_ref() != Some(&digest)
+                {
+                    entry.files_digest = Some(digest);
+                }
+            }
+        }
+    }
+}
+
+/// The digests a run's `Play` records: its own hosts', from the bindings it was prepared with.
+/// `None` for a plan without `hostSecrets`, so its record is unchanged.
+fn run_file_digests(
+    bindings: Option<&host_secrets::HostSecretBindings>,
+    run_groups: &[ResolvedInventoryGroup],
+) -> Option<BTreeMap<String, String>> {
+    let bindings = bindings.filter(|bindings| !bindings.is_empty())?;
+    Some(
+        host_secrets::hosts_of(run_groups)
+            .into_iter()
+            .filter_map(|host| bindings.digest(&host).map(|digest| (host, digest)))
+            .collect(),
+    )
+}
+
 async fn hash_playbook_inputs(
     playbook: &str,
     secret_names: &[&String],
@@ -8803,9 +9162,16 @@ async fn handle_invalid_scheduling_configuration(
 
     if let Some(unlaunched) = unlaunched {
         if unlaunched.phase == v1beta1::PlayPhase::Launching {
-            let (outcome, _requeue) =
-                resume_launching_run(context, object, api, &unlaunched.run, None, resource_status)
-                    .await?;
+            let (outcome, _requeue) = resume_launching_run(
+                context,
+                object,
+                api,
+                &unlaunched.run,
+                None,
+                None,
+                resource_status,
+            )
+            .await?;
             match outcome {
                 JobPresenceAction::Adopt => {
                     resource_status.summary = Some(format!(
@@ -9862,10 +10228,10 @@ mod tests {
         plan.spec.image = "ansible:2.18".into();
         let groups = vec![managed_ssh_group("nodes", &["a"], None)];
 
-        let baseline = preparation_fingerprint(&plan, &groups).unwrap();
+        let baseline = preparation_fingerprint(&plan, &groups, None).unwrap();
         assert_eq!(
             baseline,
-            preparation_fingerprint(&plan, &groups).unwrap(),
+            preparation_fingerprint(&plan, &groups, None).unwrap(),
             "the same inputs must fingerprint identically across calls"
         );
 
@@ -9874,7 +10240,7 @@ mod tests {
         retagged.spec.image = "ansible:2.19".into();
         assert_ne!(
             baseline,
-            preparation_fingerprint(&retagged, &groups).unwrap(),
+            preparation_fingerprint(&retagged, &groups, None).unwrap(),
             "an image change must move the fingerprint"
         );
 
@@ -9883,7 +10249,7 @@ mod tests {
         let relabelled = vec![managed_ssh_group("nodes", &["a", "b"], None)];
         assert_ne!(
             baseline,
-            preparation_fingerprint(&plan, &relabelled).unwrap(),
+            preparation_fingerprint(&plan, &relabelled, None).unwrap(),
             "a change in the resolved node set must move the fingerprint"
         );
     }
@@ -9901,9 +10267,12 @@ mod tests {
         );
 
         let groups = vec![managed_ssh_group("nodes", &["a"], None)];
-        let baseline = preparation_fingerprint(&plan, &groups).unwrap();
+        let baseline = preparation_fingerprint(&plan, &groups, None).unwrap();
         plan.spec.image_pull_policy = Some(ImagePullPolicy::Always);
-        assert_ne!(baseline, preparation_fingerprint(&plan, &groups).unwrap());
+        assert_ne!(
+            baseline,
+            preparation_fingerprint(&plan, &groups, None).unwrap()
+        );
     }
 
     /// The fingerprint is strict on purpose, but it must not be strict about something no host can
@@ -9928,19 +10297,76 @@ mod tests {
             }]
         };
 
-        let absent = preparation_fingerprint(&plan, &with_variables(None)).unwrap();
+        let absent = preparation_fingerprint(&plan, &with_variables(None), None).unwrap();
         let empty =
-            preparation_fingerprint(&plan, &with_variables(Some(serde_json::json!({})))).unwrap();
+            preparation_fingerprint(&plan, &with_variables(Some(serde_json::json!({}))), None)
+                .unwrap();
         assert_eq!(
             absent, empty,
             "an empty map renders and hashes as absence, so it must fingerprint as absence too"
         );
 
         // The canonicalization must not blunt the check it belongs to: real variables still move it.
-        let real =
-            preparation_fingerprint(&plan, &with_variables(Some(serde_json::json!({ "a": 1 }))))
-                .unwrap();
+        let real = preparation_fingerprint(
+            &plan,
+            &with_variables(Some(serde_json::json!({ "a": 1 }))),
+            None,
+        )
+        .unwrap();
         assert_ne!(absent, real, "variables a host will see still count");
+    }
+
+    /// A plan that does not use `hostSecrets` must hash, fingerprint and render exactly as it did
+    /// before the feature existed: otherwise an upgrade re-applies every playbook everywhere and
+    /// abandons every run still waiting on its locks. The literals were recorded from the code before
+    /// `hostSecrets` was added, and are the point of the test — do not "fix" them to follow a change
+    /// without understanding why the value had to move.
+    fn pinned_plan() -> PlaybookPlan {
+        let mut plan = PlaybookPlan::new(
+            "web",
+            serde_json::from_value(serde_json::json!({
+                "image": "ansible:2.18",
+                "mode": "OneShot",
+                "inventoryRefs": [{"clusterInventory": "workers"}],
+                "template": {
+                    "playbook": "- hosts: all\n  tasks: []\n",
+                    "variables": [{"secretRef": {"name": "vars"}}],
+                    "files": [
+                        {"name": "certs", "secretRef": {"name": "tls"}},
+                        {"name": "assets", "image": {"reference": "assets:1"}}
+                    ]
+                }
+            }))
+            .unwrap(),
+        );
+        plan.metadata.namespace = Some("team".into());
+        plan.metadata.uid = Some("uid".into());
+        plan
+    }
+
+    #[test]
+    fn a_plan_without_host_secrets_keeps_its_pinned_execution_hash() {
+        let secret = BTreeMap::from([(
+            "variables.yaml".to_string(),
+            k8s_openapi::ByteString(b"a: 1\n".to_vec()),
+        )]);
+        let hash =
+            execution_evaluator::calculate_execution_hash("- hosts: all\n  tasks: []\n", [&secret])
+                .fold_inventory_variables([("workers", &serde_json::json!({"k": "v"}))])
+                .fold_provides_version(Some("1.0.0"));
+
+        assert_eq!(hash.to_string(), "bfb8cd1c3d89133d");
+    }
+
+    #[test]
+    fn a_plan_without_host_secrets_keeps_its_pinned_fingerprint() {
+        let plan = pinned_plan();
+        let groups = vec![managed_ssh_group("workers", &["a", "b"], None)];
+
+        assert_eq!(
+            preparation_fingerprint(&plan, &groups, None).unwrap(),
+            "2c6421b6d79077a3"
+        );
     }
 
     /// The load-bearing property behind dropping the Job snapshot from the `Play`: rebuilding the
@@ -9963,6 +10389,7 @@ mod tests {
             &groups,
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         let rebuilt = job_builder::create_job_blueprint(
@@ -9972,6 +10399,7 @@ mod tests {
             &groups,
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
 
@@ -10009,12 +10437,13 @@ mod tests {
                 execution_hash: hash,
             },
             phase: v1beta1::PlayPhase::Prepared,
-            preparation_fingerprint: preparation_fingerprint(&plan, &prepared_groups).unwrap(),
+            preparation_fingerprint: preparation_fingerprint(&plan, &prepared_groups, None)
+                .unwrap(),
         };
 
         // A node joins the plan's inventory while the run waits on its locks.
         let joined = vec![managed_ssh_group("nodes", &["a", "b", "c"], None)];
-        let rebuilt = rebuild_prepared_inputs(&plan, &joined, &hash, &unlaunched).unwrap();
+        let rebuilt = rebuild_prepared_inputs(&plan, &joined, &hash, &unlaunched, None).unwrap();
         assert!(
             rebuilt.unchanged,
             "a host this run never targeted cannot change what it is applying"
@@ -10041,7 +10470,7 @@ mod tests {
         // Everything that superseded the run before still does. A host leaving its own set...
         let shrunk = vec![managed_ssh_group("nodes", &["a"], None)];
         assert!(
-            !rebuild_prepared_inputs(&plan, &shrunk, &hash, &unlaunched)
+            !rebuild_prepared_inputs(&plan, &shrunk, &hash, &unlaunched, None)
                 .unwrap()
                 .unchanged,
             "a host leaving the run's own set changes what it is applying to"
@@ -10051,7 +10480,7 @@ mod tests {
         let mut retagged = plan.clone();
         retagged.spec.image = "ansible:2.19".into();
         assert!(
-            !rebuild_prepared_inputs(&retagged, &joined, &hash, &unlaunched)
+            !rebuild_prepared_inputs(&retagged, &joined, &hash, &unlaunched, None)
                 .unwrap()
                 .unchanged,
             "an image change must still supersede the run"
@@ -10060,7 +10489,7 @@ mod tests {
         // ...and a new revision, refused before the groups are rebuilt at all.
         let edited = ExecutionHash::from_hex("2b").unwrap();
         assert!(
-            !rebuild_prepared_inputs(&plan, &joined, &edited, &unlaunched)
+            !rebuild_prepared_inputs(&plan, &joined, &edited, &unlaunched, None)
                 .unwrap()
                 .unchanged,
             "a new execution hash supersedes the run whatever its hosts say"
@@ -10891,6 +11320,7 @@ mod tests {
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: None,
                     retry_generation: 0,
                 },
@@ -11146,6 +11576,7 @@ mod tests {
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot,
                     retry_generation: 0,
                 },
@@ -11276,6 +11707,7 @@ mod tests {
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: Some(slot),
                     retry_generation: 0,
                 },
@@ -11367,6 +11799,7 @@ mod tests {
                     },
                 ],
                 provides_version: None,
+                host_file_digests: None,
                 triggered_slot: Some(slot),
                 retry_generation: 0,
             },
@@ -11451,6 +11884,7 @@ mod tests {
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: Some(slot),
                     retry_generation: 0,
                 },
@@ -11524,6 +11958,7 @@ mod tests {
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: Some(slot),
                     retry_generation,
                 },
@@ -11602,6 +12037,7 @@ mod tests {
                     attempt: 1,
                     inventory: Vec::new(),
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: Some(slot),
                     retry_generation: 0,
                 },
@@ -12048,6 +12484,7 @@ mod tests {
             &[],
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         let template_labels = job
@@ -13076,20 +13513,20 @@ spec:
         };
 
         assert!(matches!(
-            HostResolution::of(&hosts, &excluded, &[waiting(1)]),
+            HostResolution::of(&hosts, 0, &excluded, &[waiting(1)]),
             HostResolution::Hosts
         ));
         assert!(matches!(
-            HostResolution::of(&[], &[], &[waiting(0)]),
+            HostResolution::of(&[], 0, &[], &[waiting(0)]),
             HostResolution::Nothing
         ));
         assert!(matches!(
-            HostResolution::of(&[], &[], &[waiting(0), waiting(2)]),
+            HostResolution::of(&[], 0, &[], &[waiting(0), waiting(2)]),
             HostResolution::WaitingForDependencies
         ));
         // The refusal is the one to name: waiting does not help a Node no policy grants.
         assert!(matches!(
-            HostResolution::of(&[], &excluded, &[waiting(2)]),
+            HostResolution::of(&[], 0, &excluded, &[waiting(2)]),
             HostResolution::ExcludedByPolicy(nodes) if nodes == excluded
         ));
     }
@@ -13626,6 +14063,7 @@ spec:
                 &[],
                 &plan,
                 job_builder::TEST_DEADLINES,
+                None,
             )
             .unwrap();
             job_builder::correlate_job_to_play(&mut job, "play-uid");
@@ -13647,6 +14085,7 @@ spec:
             &[],
             &other_plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         job_builder::correlate_job_to_play(&mut foreign, "play-uid");
@@ -13665,6 +14104,7 @@ spec:
             &[],
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         job_builder::correlate_job_to_play(&mut other_run, "other-play-uid");
@@ -15026,6 +15466,7 @@ spec:
                         ..Default::default()
                     }],
                     provides_version: None,
+                    host_file_digests: None,
                     triggered_slot: None,
                     retry_generation: 0,
                 },
@@ -15150,6 +15591,7 @@ spec:
                     ..Default::default()
                 }],
                 provides_version: None,
+                host_file_digests: None,
                 triggered_slot: None,
                 retry_generation: 0,
             },
@@ -15251,6 +15693,7 @@ spec:
             &[],
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         job_builder::correlate_job_to_play(&mut job, "play-uid");
@@ -17659,5 +18102,563 @@ spec:
             RunDiagnostic::from_play_status(&finished_anyway),
             RunDiagnostic::None
         );
+    }
+}
+
+/// `hostSecrets` as the reconcile pipeline sees it: what is refused before anything is read, how a
+/// waiting host leaves the run set without leaving the plan, and the inputs a resumed run is judged
+/// against. The Secret-matching rules themselves are pinned beside the code that owns them in
+/// `host_secrets`.
+#[cfg(test)]
+mod host_secrets_tests {
+    use super::*;
+    use crate::v1beta1::{PlaybookPlanSpec, ResolvedHosts};
+    use k8s_openapi::ByteString;
+    use kube::core::ObjectMeta;
+
+    fn plan_with_files(files: serde_json::Value) -> PlaybookPlan {
+        let mut plan = PlaybookPlan::new("web", PlaybookPlanSpec::default());
+        plan.spec.template.files = Some(serde_json::from_value(files).unwrap());
+        plan.metadata.namespace = Some("team".into());
+        plan.metadata.uid = Some("uid".into());
+        plan
+    }
+
+    fn host_secrets_entry(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "name": name,
+            "hostSecrets": {"selector": {"matchLabels": {"part-of": "node-config"}}}
+        })
+    }
+
+    fn plan_with_host_secrets() -> PlaybookPlan {
+        plan_with_files(serde_json::json!([host_secrets_entry("nodeconf")]))
+    }
+
+    fn group(hosts: &[&str]) -> ResolvedInventoryGroup {
+        ResolvedInventoryGroup::ManagedSsh {
+            hosts: ResolvedHosts {
+                name: "nodes".into(),
+                hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                ..Default::default()
+            },
+            tolerations: None,
+            variables: None,
+        }
+    }
+
+    fn secret(name: &str, host: &str, data: &[(&str, &str)]) -> Secret {
+        Secret {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                annotations: Some(BTreeMap::from([(
+                    crate::v1beta1::labels::HOST_SECRET_ANNOTATION.to_string(),
+                    host.to_string(),
+                )])),
+                ..Default::default()
+            },
+            data: Some(
+                data.iter()
+                    .map(|(k, v)| (k.to_string(), ByteString(v.as_bytes().to_vec())))
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn bindings(secrets: &[Secret], inventory: &[&str]) -> host_secrets::HostSecretBindings {
+        host_secrets::HostSecretBindings::new(vec![host_secrets::bind_host_secrets(
+            "nodeconf",
+            secrets,
+            &inventory.iter().map(|h| h.to_string()).collect(),
+        )])
+    }
+
+    fn refusal(plan: &PlaybookPlan) -> String {
+        match validate_file_entries(plan) {
+            Err(ReconcileError::InvalidFileEntry { reason, .. }) => reason.to_string(),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    // ---- validation -------------------------------------------------------------------------
+
+    #[test]
+    fn a_well_formed_host_secrets_entry_is_accepted() {
+        assert!(validate_file_entries(&plan_with_host_secrets()).is_ok());
+    }
+
+    #[test]
+    fn each_selector_refusal_is_reported_against_its_entry() {
+        let cases = [
+            serde_json::json!({}),
+            serde_json::json!({"matchLabels": {"ansible.cloudbending.dev/run-id": "x"}}),
+            serde_json::json!({"matchLabels": {"not a key": "x"}}),
+            serde_json::json!({"matchExpressions": [{"key": "k", "operator": "NotIn", "values": ["v"]}]}),
+        ];
+        for selector in cases {
+            let plan = plan_with_files(serde_json::json!([
+                {"name": "nodeconf", "hostSecrets": {"selector": selector}}
+            ]));
+            match validate_file_entries(&plan) {
+                Err(ReconcileError::InvalidFileEntry { name, .. }) => {
+                    assert_eq!(name, "nodeconf", "{selector}")
+                }
+                other => panic!("{selector}: expected a refusal, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn hostsecrets_cannot_be_combined_with_another_source() {
+        // Decodes as a `hostSecrets` entry with a field beside it.
+        let mut entry = host_secrets_entry("nodeconf");
+        entry["hostPath"] = serde_json::json!({"path": "/etc"});
+        let plan = plan_with_files(serde_json::json!([entry]));
+        assert!(
+            refusal(&plan).contains("cannot be combined"),
+            "a sibling volume source is a second, unvalidated way to name one (INV-9)"
+        );
+
+        // Decodes as a `secretRef` entry carrying an unknown `hostSecrets` field: a different
+        // path to the same refusal, and the one that must never mount anything.
+        let mut entry = host_secrets_entry("nodeconf");
+        entry["secretRef"] = serde_json::json!({"name": "s"});
+        let plan = plan_with_files(serde_json::json!([entry]));
+        assert!(validate_file_entries(&plan).is_err());
+    }
+
+    #[test]
+    fn an_unrecognized_field_inside_host_secrets_is_refused_not_ignored() {
+        let plan = plan_with_files(serde_json::json!([{
+            "name": "nodeconf",
+            "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}, "mod": "0777"}
+        }]));
+        assert!(refusal(&plan).contains("unrecognized"));
+    }
+
+    #[test]
+    fn a_host_secrets_entry_that_did_not_decode_gets_its_own_message() {
+        let plan = plan_with_files(serde_json::json!([
+            {"name": "nodeconf", "hostSecrets": {"labels": "x"}}
+        ]));
+        assert!(refusal(&plan).contains("hostSecrets could not be read"));
+    }
+
+    /// `extract_file_volumes` leaves `hostSecrets` entries out, so the pairing of what is left with
+    /// the plan's entries must skip them too: an entry after one would otherwise be judged against
+    /// the wrong volume.
+    #[test]
+    fn a_host_secrets_entry_does_not_shift_the_entries_after_it() {
+        let ok = plan_with_files(serde_json::json!([
+            host_secrets_entry("nodeconf"),
+            {"name": "assets", "image": {"reference": "assets:1"}}
+        ]));
+        assert!(validate_file_entries(&ok).is_ok());
+
+        let bad = plan_with_files(serde_json::json!([
+            host_secrets_entry("nodeconf"),
+            {"name": "assets", "hostPath": {"path": "/etc"}}
+        ]));
+        match validate_file_entries(&bad) {
+            Err(ReconcileError::InvalidFileEntry { name, .. }) => assert_eq!(name, "assets"),
+            other => panic!("the hostPath entry must be the one refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_host_secrets_entry_shares_the_namespace_of_entry_names() {
+        let plan = plan_with_files(serde_json::json!([
+            host_secrets_entry("nodeconf"),
+            {"name": "nodeconf", "image": {"reference": "assets:1"}}
+        ]));
+        assert!(refusal(&plan).contains("share a name"));
+
+        for bad in ["a/b", "..", ""] {
+            let plan = plan_with_files(serde_json::json!([host_secrets_entry(bad)]));
+            assert!(validate_file_entries(&plan).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_host_secret_list_is_summarized_and_never_supersedes_a_run() {
+        let plan = plan_with_host_secrets();
+        let error = ReconcileError::HostSecretsUnavailable(kube::Error::Api(Box::new(
+            kube::core::Status::failure("secrets is forbidden", "Forbidden").with_code(403),
+        )));
+        assert!(!input_error_supersedes_unlaunched(&error));
+        assert!(!spec_input_failure(&plan, &error).summary.is_empty());
+
+        // The refusal, on the other hand, is a spec the user has to edit.
+        let refused = ReconcileError::InvalidFileEntry {
+            name: "nodeconf".into(),
+            reason: "x",
+        };
+        assert!(input_error_supersedes_unlaunched(&refused));
+        assert_eq!(
+            spec_input_failure(&plan, &refused).summary,
+            "files entry \"nodeconf\" is not usable"
+        );
+    }
+
+    // ---- the run set --------------------------------------------------------------------------
+
+    #[test]
+    fn waiting_hosts_leave_the_run_set_and_not_the_groups() {
+        let groups = vec![ResolvedHosts {
+            name: "nodes".into(),
+            hosts: vec!["a".into(), "b".into()],
+            ..Default::default()
+        }];
+
+        let unchanged = eligible_hosts_without(groups.clone(), &BTreeSet::new());
+        assert_eq!(unchanged[0].hosts, vec!["a", "b"]);
+
+        let without = eligible_hosts_without(groups, &BTreeSet::from(["a".to_string()]));
+        assert_eq!(
+            without.len(),
+            1,
+            "the group stays, the record of what it resolved to"
+        );
+        assert_eq!(without[0].hosts, vec!["b"]);
+
+        let all_gone = eligible_hosts_without(without, &BTreeSet::from(["b".to_string()]));
+        assert!(all_gone[0].hosts.is_empty());
+    }
+
+    fn status_with_hosts(hosts: &[(&str, Option<&str>)]) -> PlaybookPlanStatus {
+        PlaybookPlanStatus {
+            hosts_status: Some(
+                hosts
+                    .iter()
+                    .map(|(host, digest)| {
+                        (
+                            host.to_string(),
+                            v1beta1::HostStatus {
+                                files_digest: digest.map(str::to_string),
+                                ..Default::default()
+                            },
+                        )
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn digest_of(status: &PlaybookPlanStatus, host: &str) -> Option<String> {
+        status.hosts_status.as_ref().unwrap()[host]
+            .files_digest
+            .clone()
+    }
+
+    #[test]
+    fn digests_follow_bound_hosts_and_leave_waiting_hosts_alone() {
+        let bound = bindings(&[secret("a-conf", "a", &[("k", "v")])], &["a", "b"]);
+        let mut status = status_with_hosts(&[("a", None), ("b", Some("old")), ("c", None)]);
+
+        sync_files_digests(&mut status, Some(&bound));
+
+        assert_eq!(digest_of(&status, "a"), bound.digest("a"));
+        assert!(digest_of(&status, "a").is_some());
+        assert_eq!(
+            digest_of(&status, "b").as_deref(),
+            Some("old"),
+            "a waiting host keeps what it had: its Secret may be back before anything else changes"
+        );
+        assert_eq!(digest_of(&status, "c"), None, "not in the inventory at all");
+    }
+
+    #[test]
+    fn dropping_every_host_secrets_entry_clears_the_digests() {
+        let mut status = status_with_hosts(&[("a", Some("d")), ("b", None)]);
+        sync_files_digests(&mut status, None);
+        assert_eq!(digest_of(&status, "a"), None);
+        assert_eq!(digest_of(&status, "b"), None);
+
+        // No status yet: nothing to write to, and nothing may panic.
+        let mut empty = PlaybookPlanStatus::default();
+        sync_files_digests(&mut empty, None);
+        assert!(empty.hosts_status.is_none());
+    }
+
+    #[test]
+    fn a_run_records_the_digests_of_its_own_hosts_only() {
+        let bound = bindings(
+            &[
+                secret("a-conf", "a", &[("k", "v")]),
+                secret("b-conf", "b", &[("k", "w")]),
+            ],
+            &["a", "b"],
+        );
+        let recorded = run_file_digests(Some(&bound), &[group(&["a"])]).unwrap();
+        assert_eq!(recorded.keys().collect::<Vec<_>>(), vec!["a"]);
+        assert_eq!(Some(&recorded["a"]), bound.digest("a").as_ref());
+
+        assert!(
+            run_file_digests(None, &[group(&["a"])]).is_none(),
+            "a plan without hostSecrets leaves its record as it was"
+        );
+    }
+
+    // ---- what an idle plan says ---------------------------------------------------------------
+
+    #[test]
+    fn a_wait_for_host_secrets_outranks_a_policy_exclusion_but_not_a_host() {
+        let nodes = vec!["n".to_string()];
+        let hosts = vec!["a".to_string()];
+        assert!(matches!(
+            HostResolution::of(&hosts, 2, &nodes, &[]),
+            HostResolution::Hosts
+        ));
+        assert!(matches!(
+            HostResolution::of(&[], 2, &nodes, &[]),
+            HostResolution::WaitingForHostSecrets(2)
+        ));
+        assert!(matches!(
+            HostResolution::of(&[], 0, &nodes, &[]),
+            HostResolution::ExcludedByPolicy(_)
+        ));
+        assert!(matches!(
+            HostResolution::of(&[], 0, &[], &[]),
+            HostResolution::Nothing
+        ));
+    }
+
+    #[test]
+    fn a_plan_waiting_for_host_secrets_is_pending_or_delayed_and_never_succeeded() {
+        let waiting = HostResolution::WaitingForHostSecrets(1);
+        let status = PlaybookPlanStatus::default();
+        assert_eq!(
+            phase_without_hosts(&status, &ExecutionMode::OneShot, waiting),
+            Phase::Pending
+        );
+        assert_eq!(
+            phase_without_hosts(&status, &ExecutionMode::Recurring, waiting),
+            Phase::Delayed
+        );
+
+        // A verdict stands until the wait ends, as it does for the other two waits.
+        let failed = PlaybookPlanStatus {
+            phase: Phase::Failed,
+            ..Default::default()
+        };
+        assert_eq!(
+            phase_without_hosts(&failed, &ExecutionMode::OneShot, waiting),
+            Phase::Failed
+        );
+    }
+
+    #[test]
+    fn the_idle_summary_says_how_many_hosts_wait() {
+        let mut status = PlaybookPlanStatus::default();
+        let requeue = update_idle_status(
+            &ExecutionMode::OneShot,
+            None,
+            false,
+            false,
+            HostResolution::WaitingForHostSecrets(3),
+            Utc::now(),
+            &mut status,
+        );
+        assert!(requeue.is_none());
+        assert_eq!(status.phase, Phase::Pending);
+        let summary = status.summary.unwrap();
+        assert!(
+            summary.contains("3 host(s) waiting for host Secrets"),
+            "{summary}"
+        );
+    }
+
+    // ---- the fingerprint ----------------------------------------------------------------------
+
+    #[test]
+    fn a_plan_without_host_secrets_ignores_bindings_it_is_handed() {
+        let plan = plan_with_files(serde_json::json!([
+            {"name": "assets", "image": {"reference": "assets:1"}}
+        ]));
+        let groups = vec![group(&["a"])];
+        let some = bindings(&[secret("a-conf", "a", &[("k", "v")])], &["a"]);
+
+        assert_eq!(
+            preparation_fingerprint(&plan, &groups, None).unwrap(),
+            preparation_fingerprint(&plan, &groups, Some(&some)).unwrap()
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_runs_bindings_and_keys_but_not_contents_or_other_hosts() {
+        let plan = plan_with_host_secrets();
+        let groups = vec![group(&["a"])];
+        let fingerprint = |secrets: &[Secret], inventory: &[&str]| {
+            preparation_fingerprint(&plan, &groups, Some(&bindings(secrets, inventory))).unwrap()
+        };
+        let baseline = fingerprint(&[secret("a-conf", "a", &[("k", "v")])], &["a", "b"]);
+
+        assert_eq!(
+            baseline,
+            fingerprint(&[secret("a-conf", "a", &[("k", "changed")])], &["a", "b"]),
+            "a content-only change moves the host's digest, not the Job"
+        );
+        assert_eq!(
+            baseline,
+            fingerprint(
+                &[
+                    secret("a-conf", "a", &[("k", "v")]),
+                    secret("b-conf", "b", &[("k", "v")]),
+                ],
+                &["a", "b"]
+            ),
+            "a host outside the run is no part of it"
+        );
+        assert_ne!(
+            baseline,
+            fingerprint(&[secret("a-renamed", "a", &[("k", "v")])], &["a", "b"]),
+            "the Job names the Secret"
+        );
+        assert_ne!(
+            baseline,
+            fingerprint(&[secret("a-conf", "a", &[("k2", "v")])], &["a", "b"]),
+            "the Job lists the keys"
+        );
+        assert_ne!(
+            baseline,
+            fingerprint(&[], &["a", "b"]),
+            "a recorded host that lost its Secret is not what was prepared"
+        );
+    }
+
+    fn unlaunched_for(
+        groups: &[ResolvedInventoryGroup],
+        hash: &ExecutionHash,
+        fingerprint: String,
+    ) -> UnlaunchedRun {
+        UnlaunchedRun {
+            run: RecordedRun {
+                mirror: ActiveRun {
+                    execution_hash: hash.to_string(),
+                    run_id: "run-1".into(),
+                    job_name: "apply-web-abc-1".into(),
+                    play_uid: "play-uid".into(),
+                    hosts: groups
+                        .iter()
+                        .flat_map(|g| g.hosts().hosts.clone())
+                        .collect(),
+                    run_number: 1,
+                    attempt: 1,
+                    triggered_slot: None,
+                    retry_generation: 0,
+                },
+                execution_hash: ExecutionHash::from_hex(&hash.to_string()).unwrap(),
+            },
+            phase: v1beta1::PlayPhase::Prepared,
+            preparation_fingerprint: fingerprint,
+        }
+    }
+
+    #[test]
+    fn a_recorded_host_that_lost_its_secret_supersedes_an_unlaunched_run() {
+        let plan = plan_with_host_secrets();
+        let hash = ExecutionHash::from_hex("1a").unwrap();
+        let groups = vec![group(&["a", "b"])];
+        let have = bindings(
+            &[
+                secret("a-conf", "a", &[("k", "v")]),
+                secret("b-conf", "b", &[("k", "v")]),
+            ],
+            &["a", "b"],
+        );
+        let fingerprint = preparation_fingerprint(&plan, &groups, Some(&have)).unwrap();
+        let unlaunched = unlaunched_for(&groups, &hash, fingerprint);
+
+        let same =
+            rebuild_prepared_inputs(&plan, &groups, &hash, &unlaunched, Some(&have)).unwrap();
+        assert!(same.unchanged);
+
+        let lost = bindings(&[secret("a-conf", "a", &[("k", "v")])], &["a", "b"]);
+        let after =
+            rebuild_prepared_inputs(&plan, &groups, &hash, &unlaunched, Some(&lost)).unwrap();
+        assert!(
+            !after.unchanged,
+            "launching it would mount a volume it was not prepared for"
+        );
+    }
+
+    #[test]
+    fn host_secrets_are_not_read_as_secrets_the_plan_names() {
+        let plan = plan_with_files(serde_json::json!([
+            host_secrets_entry("nodeconf"),
+            {"name": "creds", "secretRef": {"name": "shared"}}
+        ]));
+        let names: Vec<&str> = get_related_secrets(&plan)
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, vec!["shared"]);
+    }
+
+    // ---- schedule windows ---------------------------------------------------------------------
+
+    /// A `OneShot` host owed a run by a data change after the window's run succeeded is not given a
+    /// second run in the same window: `window_taken_by_a_record` reads records, never digests. The
+    /// host runs in the next slot, and `after_taken_window` is what says so.
+    #[test]
+    fn a_data_change_inside_a_taken_window_waits_for_the_next_slot() {
+        let slot = "2025-08-12T20:00:00Z"
+            .parse::<DateTime<FixedOffset>>()
+            .unwrap();
+        let hash = ExecutionHash::from_hex("1a").unwrap();
+        let mut plan = plan_with_host_secrets();
+        plan.metadata.name = Some("plan".into());
+        plan.metadata.uid = Some("plan-uid".into());
+
+        let mut play = Play::new(
+            "apply-plan-abc-1",
+            v1beta1::PlaySpec {
+                playbook_plan: "plan".into(),
+                playbook_plan_uid: "plan-uid".into(),
+                execution_hash: hash.to_string(),
+                run_id: "run-1".into(),
+                preparation_fingerprint: "fingerprint".into(),
+                run_number: 1,
+                attempt: 1,
+                inventory: vec![ResolvedHosts {
+                    name: "group".into(),
+                    hosts: vec!["node-a".into()],
+                    ..Default::default()
+                }],
+                provides_version: None,
+                host_file_digests: Some(BTreeMap::from([("node-a".into(), "old-digest".into())])),
+                triggered_slot: Some(slot),
+                retry_generation: 0,
+            },
+        );
+        play.status = Some(v1beta1::PlayStatus {
+            phase: v1beta1::PlayPhase::Succeeded,
+            ..Default::default()
+        });
+
+        assert!(window_taken_by_a_record(
+            &[play],
+            &plan,
+            slot,
+            &hash,
+            1,
+            0,
+            &["node-a".to_string()],
+        ));
+
+        let schedule = Schedule::parse("0 20 * * *").unwrap();
+        let now = "2025-08-12T20:30:00Z"
+            .parse::<DateTime<FixedOffset>>()
+            .unwrap();
+        let (requeue, next_run) = after_taken_window(&schedule, now).unwrap();
+        assert_eq!(
+            next_run,
+            "2025-08-13T20:00:00Z"
+                .parse::<DateTime<FixedOffset>>()
+                .unwrap()
+        );
+        assert_eq!(requeue, (next_run - now).to_std().unwrap());
     }
 }

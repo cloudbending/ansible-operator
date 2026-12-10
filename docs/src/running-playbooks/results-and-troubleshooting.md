@@ -23,8 +23,8 @@ per-host status, and the summary line.
 
 | Phase | Meaning |
 |---|---|
-| `Pending` | Triggers not yet evaluated — the resting state right after creation, after the inputs changed, or while unreadable [inputs](#the-plans-inputs-cannot-be-read) or an invalid [schedule or time zone](#the-plans-schedule-or-time-zone-is-invalid) prevent a plan with no run verdict from starting. A `OneShot` plan that has not run also stays here when no `NodeAccessPolicy` grants its namespace the Nodes it selects, or when every one of them waits for another plan's dependency label — see [a `ClusterInventory` resolves to zero hosts](#a-clusterinventory-resolves-to-zero-hosts). |
-| `Delayed` | The plan is waiting for its scheduled time and has no result yet under the current playbook and inputs. A `Recurring` plan that has not run also stays here when no `NodeAccessPolicy` grants its namespace the Nodes it selects, or when every one of them waits for another plan's dependency label. |
+| `Pending` | Triggers not yet evaluated — the resting state right after creation, after the inputs changed, or while unreadable [inputs](#the-plans-inputs-cannot-be-read) or an invalid [schedule or time zone](#the-plans-schedule-or-time-zone-is-invalid) prevent a plan with no run verdict from starting. A `OneShot` plan that has not run also stays here when no `NodeAccessPolicy` grants its namespace the Nodes it selects, or when every one of them waits for another plan's dependency label — see [a `ClusterInventory` resolves to zero hosts](#a-clusterinventory-resolves-to-zero-hosts) — or when every host is [waiting for its per-host Secret](#hosts-wait-for-their-host-secret). |
+| `Delayed` | The plan is waiting for its scheduled time and has no result yet under the current playbook and inputs. A `Recurring` plan that has not run also stays here when no `NodeAccessPolicy` grants its namespace the Nodes it selects, or when every one of them waits for another plan's dependency label, or for its per-host Secret. |
 | `Applying` | A run is active: it may be waiting for host locks, preparing proxy infrastructure, or running its Job. `Running=True` means the operator has created or identified the run's own Job; `Running=False` with reason `JobIdentityMismatch` means another Job holds its name, with reason `JobDidNotStart` that its Job never started and is being cancelled, and with reason `RunRecordLost` that the run's `Play` record is gone and its Job is being stopped before its hosts are released. |
 | `Succeeded` | Every host targeted by the latest run succeeded. A `OneShot` plan is then quiet until the inputs change; a `Recurring` plan keeps this result between ticks, with `.status.nextRun` naming the next one. A plan whose inventories select no hosts at all is `Succeeded` too, since it has nothing to apply — see [a `ClusterInventory` resolves to zero hosts](#a-clusterinventory-resolves-to-zero-hosts). It can also follow a failed run whose failed hosts have since left the plan, while that run's `Play` still records the failure — see [a failed host leaves the inventory](#a-failed-host-leaves-the-inventory). The verdict remains visible if unreadable [inputs](#the-plans-inputs-cannot-be-read) or an invalid [schedule or time zone](#the-plans-schedule-or-time-zone-is-invalid) prevent another run. |
 | `Failed` | The latest run did not succeed on every host, or its recap could not be read — and at least one of those hosts was *reached*, which is what separates it from `HostsUnreachable`. A `Recurring` plan keeps this result between ticks the same way. A `OneShot` plan whose failed hosts have all left the inventory while every host it still has is up to date (a Node that joined meanwhile is not, so it keeps the verdict), or a plan of either mode left with no hosts at all, reports `Succeeded` instead — see [a failed host leaves the inventory](#a-failed-host-leaves-the-inventory). The verdict remains visible if unreadable [inputs](#the-plans-inputs-cannot-be-read) or an invalid [schedule or time zone](#the-plans-schedule-or-time-zone-is-invalid) prevent another run. Also used when the plan is refused outright — see [the plan's name is too long](#the-plans-name-is-too-long). |
@@ -63,6 +63,17 @@ It qualifies the line rather than replacing it, because both halves are true: th
 plan *has* are up to date, and three more are not its hosts yet. The clause reports the largest
 single wait and does not appear while a run is in progress, where the summary is about that run —
 the `DependenciesWaiting` condition has the full breakdown either way.
+
+A plan whose hosts are *all* [waiting for their per-host Secrets](#hosts-wait-for-their-host-secret)
+says so instead of claiming it has nothing to do:
+
+```text
+plan currently resolves to no runnable hosts: 3 host(s) waiting for host Secrets
+```
+
+The phase is `Pending` (`Delayed` for a `Recurring` plan), never `Succeeded`: a wait is not
+convergence. When only some hosts wait, the others run and the summary reads as usual; the
+`HostSecretsWaiting` condition and `.status.files` say who waits.
 
 ## Conditions
 
@@ -103,6 +114,13 @@ printer columns:
   own, copied rather than recomputed, so the plan and the `ClusterInventory` it names never
   disagree — and they are therefore taken *before* the `NodeAccessPolicy` clamp this plan is subject
   to: `.status.eligibleHosts` is what says which hosts it actually has.
+- **`HostSecretsWaiting`** — only on a plan with a
+  [`hostSecrets`](./variables-and-files.md#per-host-secrets) entry. `True`/`HostsWaiting` means a
+  host has no Secret yet, or a Secret cannot be used (no host annotation, or two Secrets for one
+  host, or a host name unusable as a directory); the message gives the counts per entry. `False`/
+  `AllHostsBound` means every targeted host has exactly one Secret in every entry. Which hosts and
+  Secrets are meant is in `.status.files`, capped at the first 20 names per list. It describes the
+  Secrets, not the plan's health, so it does not turn `Ready` false by itself.
 - **`Running`** — the operator has identified this run's own Job in a non-terminal state
   (`JobRunning`). It is set in the same reconcile that creates the Job (a run adopted during recovery
   picks it up on the next tick), and re-asserted on every tick that observes it unfinished, so it
@@ -457,6 +475,14 @@ running, and so could not decide anything this tick:
   types](./variables-and-files.md#from-another-kubernetes-volume)); the `Ready` condition says which.
   Correct the named entry; a new run does not acquire host Leases or create managed-SSH proxy pods
   for this invalid spec.
+- **"cannot list host Secrets: …"** — the operator could not list the Secrets a `hostSecrets`
+  selector picks. The `Summary` column shows this short form; the `Ready` condition carries the full
+  text, "could not list the Secrets a hostSecrets selector picks: …". It is an API error to retry
+  (most often a missing `list` permission on Secrets in an enrolled namespace, which the chart
+  grants), not something to edit, and a run already prepared is held rather than given up. An
+  unusable selector is the "files entry … is not usable" case above; the `Ready` condition says
+  whether it has no positive term, uses a reserved or malformed key, or sits beside another source
+  in the same entry.
 - **"securityContext … is not allowed"** — `spec.securityContext` asks for privilege the
   `baseline` Pod Security Standard forbids, such as `privileged: true` or an added `SYS_ADMIN`
   capability; the summary names the setting. Remove it — see [Choosing the
@@ -1138,6 +1164,39 @@ Note that `localhost` here is Ansible's *implicit* localhost, which `all` never 
 `hosts: all` play does not pick it up, and neither does the operator's completion-marker play, which
 targets `all`. A `StaticInventory` host that happens to be named `localhost` is an ordinary host of
 the plan and is reported like any other.
+
+### Hosts wait for their host Secret
+
+A host that is not run because it has no [per-host
+Secret](./variables-and-files.md#per-host-secrets) is not a failure and uses no attempt. To see who
+waits and why:
+
+```sh
+kubectl get playbookplan web -n my-team -o jsonpath='{.status.files}'
+```
+
+Each entry lists its `waitingHosts` (no Secret yet, or one with no keys), `unboundSecrets` (picked by the selector but
+carrying no usable host annotation), `conflictingHosts` (named by several Secrets) and
+`invalidHosts` (names that cannot be a directory). If a host should have a Secret and still waits,
+the usual causes are:
+
+- **The annotation.** The key is exactly `ansible.cloudbending.dev/host`, and its value is the
+  inventory host name — for a `ClusterInventory` the Node's `metadata.name`, which you can compare
+  with `kubectl get playbookplan … -o jsonpath='{.status.eligibleHosts}'`. A Secret with a misspelt
+  key, or a host the plan does not target (or is not allowed to reach), shows up under
+  `unboundSecrets`.
+- **The labels.** The Secret has to match the entry's selector now. `kubectl get secret -n my-team
+  -l app.kubernetes.io/part-of=node-config --show-labels` lists what the selector picks.
+- **The namespace.** Only Secrets in the plan's own namespace are considered.
+- **An empty Secret.** A Secret with no keys counts as not produced yet, so its host stays under
+  `waitingHosts` although the Secret exists and is bound. Fill it in; the host runs as soon as it
+  has a key.
+- **A duplicate.** Two Secrets naming one host leave it under `conflictingHosts`; the operator will
+  not choose. Delete the stale one.
+- **An operator-owned Secret.** Secrets the operator created, or that belong to a `PlaybookPlan`,
+  are never picked up, whatever their labels.
+
+The host runs as soon as the Secret is fixed; nothing needs to be nudged.
 
 ### A dependency never becomes satisfied
 

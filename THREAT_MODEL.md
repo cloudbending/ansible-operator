@@ -54,7 +54,7 @@ schedule onto, plus read/write access to Secrets in its **enrolled** namespaces
 | A2 | **The operator's SSH CA private key** (in-memory only, held in the operator process) | Signs *both* host and client certs. Whoever holds it can mint a client cert with principal `root` and SSH into any proxy pod → A1. Never persisted to the cluster; an operator restart rotates it. No in-process rotation or revocation. |
 | A3 | **Per-run client-cert Secret** (`managed-ssh-client-<run-id>`, plan ns) | A live credential trusted by every proxy pod of that run. Created in the plan namespace so the Job pod can mount it (pods only mount same-namespace Secrets); owner-referenced to the PlaybookPlan and deleted by name at run completion. |
 | A4 | **NodeAccessPolicy resources** (cluster-scoped) | The admin-authored ceiling that decides which namespace may target which nodes. Cluster-scoped, so authoring one needs cluster RBAC. Tampering = privilege escalation to more nodes. |
-| A5 | **Tenant Secrets** referenced by PlaybookPlans (vars, files, StaticInventory SSH keys) | Contain credentials the playbook uses; the operator can read Secrets in its enrolled namespaces (operator ns ∪ `watchNamespaces`), not cluster-wide. |
+| A5 | **Tenant Secrets** referenced **or selected** (`hostSecrets`) by PlaybookPlans (vars, files, StaticInventory SSH keys) | Contain credentials the playbook uses; the operator can read Secrets in its enrolled namespaces (operator ns ∪ `watchNamespaces`), not cluster-wide. |
 | A6 | **Playbook content & execution integrity** | The playbook runs as root on nodes. Tampering with it = arbitrary node code execution. |
 | A7 | **Cluster control plane / node kubelet identities** | Reachable *from* a rooted node (A1); the blast radius of A1. |
 
@@ -134,7 +134,10 @@ Numbered entry points where an actor injects data or makes a request:
    Tenant-controlled.
 2. **ClusterInventory spec** — node label selectors → requested nodes. Tenant-controlled.
 3. **StaticInventory spec** — literal hostnames/IPs + SSH `SecretRef`. Tenant-controlled.
-4. **Referenced Secrets** — variable/file/SSH-key Secrets in the plan namespace.
+4. **Referenced Secrets** — variable/file/SSH-key Secrets in the plan namespace; and, for a `files`
+   entry with `hostSecrets`, every Secret a plan-authored label selector picks there, bound to a
+   host by the Secret's own `ansible.cloudbending.dev/host` annotation (T-INFO-4, T-ESC-11). The
+   writer of such a Secret is whoever may write Secrets in that namespace, not the plan's author.
 5. **NodeAccessPolicy spec** — namespaceSelector + nodeSelector. Admin-controlled.
 6. **Node & Namespace labels** — consumed by selectors on both sides. Controlled by
    whoever can label nodes/namespaces (normally cluster admin; see T-ESC-3) — **and, for keys under
@@ -352,6 +355,28 @@ waits only for the configured heartbeat-aware grace period. It never adopts that
 run's client-cert Secret during cleanup, but Kubernetes cannot guarantee the already-running
 container has exited until the kubelet returns. This is a residual availability and stale-process risk
 on the unreachable Node, not a path for a new run to authenticate to that proxy.
+
+**T-INFO-4 — Label-selected Secrets mount data nobody named.**
+A `files` entry with `hostSecrets` selects Secrets by label and binds each to a host by annotation,
+so the Secrets a run mounts are not listed in the plan: they are whatever carries the labels when
+the run is prepared, written by whoever may write Secrets in the namespace. Two things follow.
+Anyone who can create or label a Secret there can put data in front of a host's playbook. And every
+Secret mounted for a run is visible to the whole run's pod, because the pod has one playbook.
+- *Mitigation:* the selector must contain a positive term (an empty or negative-only one would pick
+  up the whole namespace) and is checked for label syntax before it reaches the API server, so what
+  the server selects is what the operator reasons about; it may not name a key in the operator's own
+  label domain; Secrets are listed in the plan's own namespace only; a run mounts only the Secrets
+  of the hosts it renders after INV-3b's re-authorization, never a set read from a record, so a
+  Secret bound to a Node outside the run, or one a `NodeAccessPolicy` keeps this namespace from, is
+  never mounted or digested; one host's Secret is bound to that host and conflicts are refused, not
+  guessed. See INV-10.
+- *Residual:* anyone with Secret write access in the namespace can bind data to a host, and every
+  Secret mounted for a run is readable by that run's playbook for every host it targets. This is the
+  namespace boundary `secretRef` already sits inside — the operator can read every Secret in an
+  enrolled namespace either way, and a `secretRef` can name any of them — but a selector is a
+  standing grant where a `secretRef` is a single name, so restrict Secret writes in enrolled
+  namespaces (§6) and keep them dedicated to Ansible operations.
+- *Severity:* **Low** — same namespace boundary as `secretRef`.
 
 ### Denial of service
 
@@ -595,6 +620,21 @@ or `restricted`, which is not the Kubernetes default.
 - *Severity:* **High if bypassed**; Low with the check, and lower with Pod Security admission too.
   See INV-9.
 
+**T-ESC-11 — Steering an operator-owned Secret into a run.**
+A `hostSecrets` selector is plan-authored, and the Secrets in the plan namespace include ones the
+operator creates: the per-run client-certificate Secret (A3, the credential every proxy pod of that
+run trusts) and each plan's generated workspace Secret. Were either selectable, a plan could mount
+another run's credential into its own pod (T-INFO-3) or read a workspace it should not.
+- *Mitigation:* two independent refusals. A selector that names a key in the
+  `ansible.cloudbending.dev` label domain (the prefix itself or any subdomain, which is the form
+  Node label keys take) is refused. And a Secret that a `PlaybookPlan` owns, or that carries *any*
+  label in that domain, is never a candidate whatever the selector says; this runs before digesting
+  and before status is reported, so such a Secret's name never reaches `status.files`. The A3 Secret
+  carries the run-ID label and is covered by the second rule even if the first were bypassed.
+- *Residual:* an operator-owned Secret created without an owner reference or an operator-domain
+  label would not be recognized; the operator creates none.
+- *Severity:* **High if bypassed**; Low with both refusals. See INV-10, T-INFO-3.
+
 ---
 
 ## 6. Deployment assumptions & required controls
@@ -634,6 +674,10 @@ This design is **only** as strong as the environment it runs in. The following a
    Job pod; admission is the independent second layer, and also covers Jobs created by anything
    other than the operator. The operator namespace is the exception — it must stay `privileged` for
    the proxy pods — which is one more reason plans do not belong there.
+9. **Restrict who may create or label Secrets in enrolled namespaces where plans use `hostSecrets`**
+   to the producer of those Secrets and the administrators (T-INFO-4). A selector is a standing
+   grant: whatever carries the labels when a run is prepared is mounted for the host its annotation
+   names.
 
 ---
 
@@ -677,6 +721,12 @@ This design is **only** as strong as the environment it runs in. The following a
   than the `baseline` Pod Security Standard (`privileged_security_context_setting`), or whose
   `files` entry uses a volume type outside `ALLOWED_FILE_VOLUME_SOURCES`, MUST be refused before any
   Lease or proxy pod is taken (T-ESC-10).
+- **INV-10 — Selected Secrets stay tenant data and stay inside the run.** A `hostSecrets` selector
+  MUST contain a positive term, MUST NOT mention an operator-domain label key, and is validated for
+  label syntax before it reaches the API server. A Secret owner-referenced by a PlaybookPlan, or
+  carrying any operator-domain label, MUST never be a candidate. A run mounts only the Secrets bound
+  to hosts of the groups it renders after the INV-3b re-authorization, never a set read from a
+  record (T-INFO-4, T-ESC-11). (Tests in `host_secrets.rs`, `job_builder.rs`.)
 
 Any change touching these paths should re-verify the corresponding unit tests and this list.
 
@@ -689,7 +739,7 @@ From [`clusterrole.yaml`](chart/templates/clusterrole.yaml) (cluster-wide) and
 
 | Resource | Verbs | Scope | Risk note |
 |----------|-------|-------|-----------|
-| secrets | get,list,watch,create,patch,delete | **enrolled ns only** | Reads/writes Secrets only in enrolled namespaces, not cluster-wide. `delete` reaps the per-run managed-ssh client-cert Secret, created in the plan namespace so the Job pod can mount it. |
+| secrets | get,list,watch,create,patch,delete | **enrolled ns only** | Reads/writes Secrets only in enrolled namespaces, not cluster-wide. `delete` reaps the per-run managed-ssh client-cert Secret, created in the plan namespace so the Job pod can mount it. `list` is also how a plan's `hostSecrets` selector is evaluated (a label-selected, server-side `List` in the plan namespace each reconcile; T-INFO-4). |
 | secrets | delete,deletecollection | operator ns | Run cleanup (per-host proxy Secrets). |
 | jobs | get,list,watch,create,delete | **enrolled ns only** | One Job per run in the plan ns, not cluster-wide. `delete` cancels the run of a deleted plan or a run whose `Play` record disappeared, rather than leaving the pod to the deleting client's propagation policy, and the Job of a run that never started within `runs.startTimeoutSeconds`; finished Jobs are reaped by their TTL. The operator deletes only a Job it has validated as its own run's (UID precondition included), but RBAC cannot scope `delete` to Jobs it created, so the grant covers every Job in an enrolled namespace. |
 | pods | get,list,watch | **enrolled ns only** | Read termination message, not cluster-wide. |

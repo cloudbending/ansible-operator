@@ -156,16 +156,50 @@ capabilities beyond the runtime defaults, SELinux types such as `spc_t`, unmaske
 types the `restricted` standard allows plus image volumes. Settings that make the pod stricter stay
 available.
 
-The SSH keys, `known_hosts` and secret variables the playbook reads are mounted readable by root
-only. When the plan guarantees a non-root user (`runAsUser` or `runAsNonRoot`), they are readable by
-every user in the pod instead. Only the plan's own image runs there, and a non-root user could not
-read them otherwise.
+The SSH keys, `known_hosts`, secret variables and
+[`hostSecrets`](../running-playbooks/variables-and-files.md#per-host-secrets) files the playbook
+reads are mounted readable by root only. When the plan guarantees a non-root user (`runAsUser` or
+`runAsNonRoot`), they are readable by every user in the pod instead. Only the plan's own image runs
+there, and a non-root user could not read them otherwise.
 
 That check is the operator's own and does not depend on admission. Enforcing Pod Security
 `baseline` or `restricted` on every enrolled namespace as well (`pod-security.kubernetes.io/enforce`)
 is strongly recommended, so admission backs it independently and also covers Jobs created by
 anything else — see [Deployment → Workload security
 contexts](./deployment.md#workload-security-contexts).
+
+## Per-host Secrets
+
+A [`hostSecrets`](../running-playbooks/variables-and-files.md#per-host-secrets) entry picks Secrets
+by label, so it picks up Secrets that were created *after* the plan, possibly by someone else. A
+Secret names its host in an annotation, and anyone who can create or label Secrets in the namespace
+can therefore bind data to a host: that data reaches the playbook pod and anything the playbook does
+with it. This stays inside the namespace trust boundary. The operator's authority does not widen (it
+could already read every Secret in an enrolled namespace, and `secretRef` can name any of them), but
+a selector is a standing grant where a `secretRef` is a single name. Restrict who may create and
+label Secrets in enrolled namespaces accordingly; the namespace is meant to be dedicated to Ansible
+operations in any case.
+
+What the operator does to keep the feature from reaching further:
+
+- A selector needs a **positive term**. An empty or negative-only selector would pick up every
+  Secret in the namespace and is refused, rather than treated as "match nothing".
+- The selector is checked for **label syntax** before it is sent to the API server, so a value
+  cannot smuggle a second term (`x,ansible.cloudbending.dev/run-id`) past the rules below, and what
+  the server selects is what the operator's own watch reasons about.
+- A selector may not mention a label key in the `ansible.cloudbending.dev` domain, subdomains
+  included, and a Secret the operator owns is **never a candidate** whatever the selector says: one
+  that a `PlaybookPlan` owns (the generated workspace), or that carries any label in the operator's
+  domain (the per-run client certificate of a managed-SSH run). A plan cannot be used to mount
+  another run's credentials, and such a Secret's name never appears in the plan's status.
+- A run mounts only the Secrets of **the hosts it renders**, taken from the hosts the run was just
+  re-authorized for. A Secret bound to a host outside the run, or to a Node a `NodeAccessPolicy`
+  keeps this namespace from, is reported as unbound and is never mounted or digested.
+- The files are mounted with the same mode rule as every other secret file the playbook reads.
+
+What it does not do: everything mounted is visible to the whole run's pod, and the playbook decides
+what reaches which node. Treat a playbook that handles per-host Secrets as able to read all those of
+the hosts it targets.
 
 ## The playbook pod's Kubernetes access
 
@@ -239,13 +273,16 @@ cannot reach:
 
 ## Invariants
 
-The properties above are pinned by the numbered invariants in `THREAT_MODEL.md` §7, enforced by
-unit tests. In brief: fail-closed selectors (INV-1); enforcement is intersection-only and can only
-remove hosts (INV-2); it runs before any proxy infra, every reconcile (INV-3), and every fresh or
-resumed run re-authorizes the exact set before creating proxies (INV-3b); cross-run isolation is
-per-run cert principals (INV-4); the Node allow-set is a live read (INV-5); the CA private key
-never leaves the process (INV-6); proxy pods are labelled so cleanup can never sweep the ansible Job
-pod (INV-7); and the operator writes only its own dependency label keys on a Node, never a Node's
-spec, annotations or anybody else's labels (INV-8); and a plan cannot make its Job pod privileged,
-through its security context or a `files` volume (INV-9). If you are modifying the operator, do not
-regress these without an explicit, deliberate decision.
+The properties above are pinned by the numbered invariants in `THREAT_MODEL.md` §7, enforced by unit
+tests. In brief: fail-closed selectors (INV-1); enforcement is intersection-only and can only remove
+hosts (INV-2); it runs before any proxy infra, every reconcile (INV-3), and every fresh or resumed
+run re-authorizes the exact set before creating proxies (INV-3b); cross-run isolation is per-run
+cert principals (INV-4); the Node allow-set is a live read (INV-5); the CA private key never leaves
+the process (INV-6); proxy pods are labelled so cleanup can never sweep the ansible Job pod (INV-7);
+and the operator writes only its own dependency label keys on a Node, never a Node's spec,
+annotations or anybody else's labels (INV-8); a plan cannot make its Job pod privileged, through its
+security context or a `files` volume (INV-9); and a `hostSecrets` selector stays tenant data and
+stays inside the run: it needs a positive term and valid label syntax, never names the operator's
+label domain, can never select a Secret the operator owns, and a run mounts only the hosts it was
+just re-authorized for (INV-10). If you are modifying the operator, do not regress these without an
+explicit, deliberate decision.

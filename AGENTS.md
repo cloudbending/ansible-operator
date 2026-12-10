@@ -24,6 +24,10 @@ explicit instruction — stop and surface it instead:
 - **INV-8** The only Node writes are `dependency_keys::label_key` labels from the plan's own ns/name.
 - **INV-9** A plan's `securityContext` above Pod Security `baseline`, or a `files` volume outside
   `ALLOWED_FILE_VOLUME_SOURCES`, is refused before any Lease or proxy pod (`job_builder.rs`).
+- **INV-10** A `hostSecrets` selector needs a positive term, valid label syntax and no
+  operator-domain key; Secrets owned by a plan or labelled in the operator's domain are never
+  candidates; a run mounts only the Secrets of the hosts it renders after INV-3b's re-authorization
+  (`host_secrets.rs`, `job_builder.rs`).
 
 Looks like cleanup, is not: `StrictModes no` in `render_sshd_config`, and the client-cert Secret
 living in the *plan* namespace (see `managed_ssh.rs`).
@@ -51,6 +55,15 @@ Each is explained at the code it names; read that before changing it.
 - Node labels: status first, labels after; only on a real value change (`node_labels.rs`).
 - Unsynced `Store`s answer wrongly rather than failing: the initial cache waits are bounded and
   fatal, and the controllers are `join!`ed, not spawned.
+- `hostSecrets` contents never enter the execution hash: per-host digests live in `HostStatus`
+  (`filesDigest`, `lastAppliedFilesDigest`) and `Play` (`hostFileDigests`).
+- Waiting and problem `hostSecrets` hosts are filtered from `status.eligibleHosts` only, never from
+  the resolved groups, which feed the hash, `provides` labels and `rebuild_prepared_inputs`.
+- `preparation_fingerprint` covers `(host, entry, secret name, keys)` for the run's hosts, because
+  the Job blueprint names the Secrets; it moves on none of that for a plan without `hostSecrets`
+  (pinned).
+- The `OneShot` outdated predicate is shared (`execution_evaluator::host_needs_apply`) by the run's
+  target set and the Node watch; `Recurring` ignores digests.
 - Raw cron strings go only through `triggers::Schedule::parse`; schedule evaluation stays total.
 - New `watcher` streams use `watch_stream::restarting_watcher`, not `.default_backoff()`.
 - The completion-marker task name is duplicated in `playbook_renderer.rs` and
