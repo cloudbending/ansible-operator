@@ -312,4 +312,61 @@ mod tests {
         assert_eq!(status.host_count, 1);
         assert_eq!(status.waiting_hosts, 1);
     }
+
+    /// The contract `hostSecrets` rests on: the host an inventory resolves to, the key it has in the
+    /// rendered Ansible inventory, and the directory `files/<entry>/<host>/` a playbook reads are all
+    /// the Node's `metadata.name`, which is also what a Secret's host annotation names. Nothing in
+    /// the operator derives a host name any other way; this fails if that ever changes, rather than
+    /// binding a Secret to a host the playbook calls something else.
+    #[test]
+    fn a_cluster_inventory_host_is_the_nodes_name_in_status_and_in_the_rendered_inventory() {
+        use crate::v1beta1::{
+            ResolvedInventoryGroup,
+            ansible::{ManagedSshHostInfo, RenderContext, render_inventory},
+        };
+        use std::collections::BTreeMap;
+
+        let status = status_for(
+            &inventory(vec![group("workers", vec![])]),
+            &[
+                node("worker-1.example.com", &[("node-role", "worker")]),
+                node("control-plane", &[("node-role", "control-plane")]),
+            ],
+        );
+        assert_eq!(status.resolved_hosts.len(), 1);
+        assert_eq!(status.resolved_hosts[0].hosts, vec!["worker-1.example.com"]);
+
+        let groups: Vec<ResolvedInventoryGroup> = status
+            .resolved_hosts
+            .iter()
+            .cloned()
+            .map(|hosts| ResolvedInventoryGroup::ManagedSsh {
+                hosts,
+                tolerations: None,
+                variables: None,
+            })
+            .collect();
+        let managed = BTreeMap::from([(
+            "worker-1.example.com".to_string(),
+            ManagedSshHostInfo::Unreachable,
+        )]);
+        let static_paths = BTreeMap::new();
+        let rendered = render_inventory(
+            &groups,
+            &RenderContext {
+                managed_ssh_hosts: &managed,
+                managed_ssh_client_key_path: "/key",
+                managed_ssh_known_hosts_path: "/known_hosts",
+                ssh_paths_by_static_inventory: &static_paths,
+            },
+        )
+        .unwrap();
+
+        let parsed: serde_json::Value = serde_saphyr::from_str(&rendered).unwrap();
+        let hosts = parsed["workers"]["hosts"].as_object().unwrap();
+        assert_eq!(
+            hosts.keys().collect::<Vec<_>>(),
+            vec!["worker-1.example.com"]
+        );
+    }
 }

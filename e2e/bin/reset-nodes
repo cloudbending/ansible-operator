@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Forget what earlier tests left on the nodes. Nodes outlive a test, and the tests count how often
+# the playbook ran on a node by the lines of /etc/e2e/runs, so every test starts here.
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+for node in ${WORKERS//,/ }; do
+    "$ENGINE" exec "$node" rm -rf /etc/e2e
+done

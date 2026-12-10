@@ -1,0 +1,71 @@
+# A selector that could reach more than the plan's own Secrets is refused before anything runs
+# (INV-10).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: refused-selector
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: five unusable selectors
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - apply: { file: plans.yaml }
+        # refused-empty
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: refused-empty }
+              status:
+                (length(conditions[?type == 'Ready' && contains(message, 'is not usable') && contains(message, 'would select every Secret in the namespace')]) == `1`): true
+        # refused-negative-only
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: refused-negative-only }
+              status:
+                (length(conditions[?type == 'Ready' && contains(message, 'is not usable') && contains(message, 'at least one positive term')]) == `1`): true
+        # refused-reserved-key
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: refused-reserved-key }
+              status:
+                (length(conditions[?type == 'Ready' && contains(message, 'is not usable') && contains(message, 'ansible.cloudbending.dev domain')]) == `1`): true
+        # refused-reserved-subdomain
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: refused-reserved-subdomain }
+              status:
+                (length(conditions[?type == 'Ready' && contains(message, 'is not usable') && contains(message, 'ansible.cloudbending.dev domain')]) == `1`): true
+        # refused-injected-value
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: refused-injected-value }
+              status:
+                (length(conditions[?type == 'Ready' && contains(message, 'is not usable') && contains(message, 'not a valid label value')]) == `1`): true
+        - script:
+            content: |
+              set -eu
+              # Refused before any run: no Job, no proxy pod, no per-run Lease, nothing on a node.
+              test -z "$(kubectl get jobs -n "$NAMESPACE" -o name)"
+              test -z "$(kubectl get pods -n ansible-system -l ansible.cloudbending.dev/component=managed-ssh-proxy -o name)"
+              test -z "$(kubectl get leases -n ansible-system -o name)"
+              test "$(node-runs ansible-e2e-worker)" -eq 0
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

@@ -1,0 +1,10 @@
+# The two kind workers as a ClusterInventory.
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: ClusterInventory
+metadata:
+  name: workers
+spec:
+  hosts:
+    - name: workers
+      matchExpressions:
+        - { key: node-role.kubernetes.io/control-plane, operator: DoesNotExist }

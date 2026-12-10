@@ -358,6 +358,13 @@ Security Standard forbids, and accepts `files` volumes only of the types the `re
 allows plus image volumes (see [Security → the playbook pod's
 privileges](./security.md#the-playbook-pods-privileges)).
 
+A plan's [`hostSecrets`](../running-playbooks/variables-and-files.md#per-host-secrets) entry mounts
+every Secret its selector matches for the hosts of a run, and those can be created later, by anyone
+who may write Secrets there. Where plans use it, restrict who may create or label Secrets in the
+enrolled namespaces to the producer and the administrators (see [Security → per-host
+Secrets](./security.md#per-host-secrets)). The chart needs nothing extra for it: the operator
+already holds `list` and `watch` on Secrets in every enrolled namespace.
+
 The operator does not depend on admission for this, but backing the check with Pod Security
 admission on every enrolled tenant namespace is strongly recommended, so it holds independently of
 the operator and also covers Jobs created by anything else:

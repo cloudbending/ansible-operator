@@ -9,7 +9,10 @@ use crate::{
     },
 };
 
-use super::{execution_evaluator::ExecutionHash, locking::BlockedBy, node_labels, node_recreation};
+use super::{
+    execution_evaluator::ExecutionHash, host_secrets::HostSecretBindings, locking::BlockedBy,
+    node_labels, node_recreation,
+};
 
 /// Whether this run's single Job has reached a terminal state — `Complete` or `Failed`.
 pub fn job_finished(job: &batch::v1::Job) -> bool {
@@ -50,6 +53,11 @@ pub struct RunRecord<'a> {
     /// The groups this run targeted, which is what says whether a host is a cluster Node. Taken
     /// from the run's record because the tick folding a result in has not resolved an inventory yet.
     pub inventory: &'a [crate::v1beta1::ResolvedHosts],
+    /// Per host, the `hostSecrets` digest *that run's* record was prepared with; `None` for a plan
+    /// without any or a run whose record is gone. Taken from the record for the reason the version
+    /// is: data that changed between preparation and pod start is not what was applied, so the host
+    /// must come out outdated once more rather than be credited with data it never received.
+    pub host_file_digests: Option<&'a std::collections::BTreeMap<String, String>>,
 }
 
 /// `nodes` is consulted for one thing: whether the Node standing under a succeeded host's name is
@@ -115,6 +123,13 @@ pub fn apply_terminal_play_status(
             entry.last_applied_hash = run.execution_hash.to_string();
             entry.applied_at = run.started_at;
             entry.applied_version = run.provides_version.map(str::to_string);
+            // The fourth half of the claim, and the reason it moves only here: data counts as
+            // applied exactly when the playbook does. `None` when the run carried no digest, which
+            // reads as "applied no `hostSecrets` data" and leaves a later digest outdated.
+            entry.last_applied_files_digest = run
+                .host_file_digests
+                .and_then(|digests| digests.get(host))
+                .cloned();
         }
         entry.last_outcome = result.outcome.clone();
         // The run's own finish time when the record carries one, so replaying a recovered result
@@ -346,6 +361,73 @@ pub fn set_dependencies_waiting_condition(
         }
     };
 
+    upsert_condition(&mut status.conditions, condition);
+}
+
+/// Reports whether every host the plan targets has its `hostSecrets` Secret, with the full counts
+/// that `status.files` caps.
+///
+/// Absent on a plan with no `hostSecrets` entry, for the reason `DependenciesWaiting` is: a condition
+/// answering a question the plan does not pose is noise on every object that does not have the
+/// problem. `True` means at least one host or Secret needs attention, and the message says how many
+/// per entry. It is not a summary clause: `append_dependency_summary_clause` relies on being the
+/// only thing appended to the summary, and the printer column already has the all-hosts-waiting
+/// case.
+pub fn set_host_secrets_waiting_condition(
+    status: &mut PlaybookPlanStatus,
+    bindings: Option<&HostSecretBindings>,
+) {
+    let Some(bindings) = bindings.filter(|bindings| !bindings.is_empty()) else {
+        status
+            .conditions
+            .retain(|condition| condition.type_ != "HostSecretsWaiting");
+        return;
+    };
+
+    let problems: Vec<String> = bindings
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let counts = [
+                (entry.waiting.len(), "host(s) waiting for their Secret"),
+                (entry.unbound_secrets.len(), "Secret(s) bound to no host"),
+                (
+                    entry.conflicting_hosts.len(),
+                    "host(s) named by several Secrets",
+                ),
+                (
+                    entry.invalid_hosts.len(),
+                    "host(s) with a name unusable as a path",
+                ),
+            ];
+            let parts: Vec<String> = counts
+                .iter()
+                .filter(|(count, _)| *count > 0)
+                .map(|(count, what)| format!("{count} {what}"))
+                .collect();
+            (!parts.is_empty()).then(|| format!("files '{}': {}", entry.entry, parts.join(", ")))
+        })
+        .collect();
+
+    let condition = if problems.is_empty() {
+        PlaybookPlanCondition {
+            type_: "HostSecretsWaiting".into(),
+            status: "False".into(),
+            reason: Some("AllHostsBound".into()),
+            message: Some(
+                "every targeted host has exactly one Secret for each hostSecrets entry".into(),
+            ),
+            last_transition_time: Some(chrono::Local::now().fixed_offset()),
+        }
+    } else {
+        PlaybookPlanCondition {
+            type_: "HostSecretsWaiting".into(),
+            status: "True".into(),
+            reason: Some("HostsWaiting".into()),
+            message: Some(problems.join("; ")),
+            last_transition_time: Some(chrono::Local::now().fixed_offset()),
+        }
+    };
     upsert_condition(&mut status.conditions, condition);
 }
 
@@ -1373,6 +1455,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: Some("1.4.2"),
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1389,6 +1472,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: Some("1.5.0"),
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1427,6 +1511,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1465,6 +1550,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &h,
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1531,6 +1617,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &h,
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1603,6 +1690,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &h,
                 provides_version: None,
+                host_file_digests: None,
                 started_at: Some(started),
                 inventory: &[],
             },
@@ -1671,6 +1759,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &h,
                 provides_version: Some("1.4.2"),
+                host_file_digests: None,
                 started_at: Some(started),
                 inventory: &inventory,
             },
@@ -1889,6 +1978,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -1918,6 +2008,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -2045,6 +2136,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -2196,6 +2288,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -2321,6 +2414,7 @@ mod tests {
             &RunRecord {
                 execution_hash: &hash(),
                 provides_version: None,
+                host_file_digests: None,
                 started_at: None,
                 inventory: &[],
             },
@@ -2341,5 +2435,183 @@ mod tests {
             ready.message.as_deref(),
             Some("0/2 hosts completed successfully")
         );
+    }
+
+    fn digests(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(host, digest)| (host.to_string(), digest.to_string()))
+            .collect()
+    }
+
+    fn apply_with_digests(
+        status: &mut PlaybookPlanStatus,
+        phase: PlayPhase,
+        outcomes: &[(&str, HostOutcome)],
+        host_file_digests: Option<&BTreeMap<String, String>>,
+    ) {
+        let play_status = PlayStatus {
+            phase,
+            host_count: outcomes.len() as u32,
+            hosts: outcomes
+                .iter()
+                .map(|(host, outcome)| (host.to_string(), result(outcome.clone())))
+                .collect(),
+            ..Default::default()
+        };
+        apply_terminal_play_status(
+            &RunRecord {
+                execution_hash: &hash(),
+                provides_version: None,
+                host_file_digests,
+                started_at: None,
+                inventory: &[],
+            },
+            &play_status,
+            &no_nodes(),
+            status,
+        );
+    }
+
+    /// Data counts as applied exactly when the playbook does: the digest moves with
+    /// `lastAppliedHash`, from the run's own record, and never for a host that did not succeed.
+    #[test]
+    fn a_runs_files_digest_is_credited_only_to_the_hosts_that_succeeded() {
+        let mut status = PlaybookPlanStatus::default();
+        let run = digests(&[("a", "digest-a"), ("b", "digest-b")]);
+
+        apply_with_digests(
+            &mut status,
+            PlayPhase::Failed,
+            &[("a", HostOutcome::Succeeded), ("b", HostOutcome::Failed)],
+            Some(&run),
+        );
+
+        let hosts = status.hosts_status.as_ref().unwrap();
+        assert_eq!(
+            hosts["a"].last_applied_files_digest.as_deref(),
+            Some("digest-a")
+        );
+        assert_eq!(
+            hosts["b"].last_applied_files_digest, None,
+            "a failed host did not receive the data"
+        );
+        assert_eq!(
+            hosts["a"].files_digest, None,
+            "the desired digest is the reconcile's to write, never the result's"
+        );
+
+        // A host that fails afterwards keeps the digest its last success applied.
+        apply_with_digests(
+            &mut status,
+            PlayPhase::Failed,
+            &[("a", HostOutcome::Failed)],
+            Some(&digests(&[("a", "newer")])),
+        );
+        assert_eq!(
+            status.hosts_status.as_ref().unwrap()["a"]
+                .last_applied_files_digest
+                .as_deref(),
+            Some("digest-a")
+        );
+
+        // A success of a run that carried no digests applied no `hostSecrets` data, which is what
+        // lets a later digest read as outdated.
+        apply_with_digests(
+            &mut status,
+            PlayPhase::Succeeded,
+            &[("a", HostOutcome::Succeeded)],
+            None,
+        );
+        assert_eq!(
+            status.hosts_status.as_ref().unwrap()["a"].last_applied_files_digest,
+            None
+        );
+    }
+
+    fn bindings_with(
+        entry: &str,
+        waiting: &[&str],
+        unbound: &[&str],
+        bound: &[&str],
+    ) -> HostSecretBindings {
+        use crate::v1beta1::controllers::playbookplancontroller::host_secrets::{
+            BoundSecret, EntryBindings,
+        };
+        HostSecretBindings::new(vec![EntryBindings {
+            entry: entry.into(),
+            bound: bound
+                .iter()
+                .map(|host| {
+                    (
+                        host.to_string(),
+                        BoundSecret {
+                            name: format!("s-{host}"),
+                            keys: vec![],
+                            content: 0,
+                        },
+                    )
+                })
+                .collect(),
+            waiting: waiting.iter().map(|host| host.to_string()).collect(),
+            unbound_secrets: unbound.iter().map(|name| name.to_string()).collect(),
+            ..Default::default()
+        }])
+    }
+
+    #[test]
+    fn the_host_secrets_condition_counts_what_status_files_caps() {
+        let find = |status: &PlaybookPlanStatus| {
+            status
+                .conditions
+                .iter()
+                .find(|condition| condition.type_ == "HostSecretsWaiting")
+                .cloned()
+        };
+        let mut status = PlaybookPlanStatus::default();
+
+        // A plan without `hostSecrets` carries no such condition.
+        set_host_secrets_waiting_condition(&mut status, None);
+        assert!(find(&status).is_none());
+        set_host_secrets_waiting_condition(&mut status, Some(&HostSecretBindings::default()));
+        assert!(find(&status).is_none());
+
+        set_host_secrets_waiting_condition(
+            &mut status,
+            Some(&bindings_with("nodeconf", &["b", "c"], &["loose"], &["a"])),
+        );
+        let condition = find(&status).unwrap();
+        assert_eq!(condition.status, "True");
+        assert_eq!(condition.reason.as_deref(), Some("HostsWaiting"));
+        let message = condition.message.unwrap();
+        assert!(message.contains("files 'nodeconf'"), "{message}");
+        assert!(
+            message.contains("2 host(s) waiting for their Secret"),
+            "{message}"
+        );
+        assert!(
+            message.contains("1 Secret(s) bound to no host"),
+            "{message}"
+        );
+
+        set_host_secrets_waiting_condition(
+            &mut status,
+            Some(&bindings_with("nodeconf", &[], &[], &["a", "b"])),
+        );
+        let condition = find(&status).unwrap();
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason.as_deref(), Some("AllHostsBound"));
+
+        // Settled: an identical tick leaves the transition time alone, so the status patch is empty.
+        let settled = find(&status).unwrap().last_transition_time;
+        set_host_secrets_waiting_condition(
+            &mut status,
+            Some(&bindings_with("nodeconf", &[], &[], &["a", "b"])),
+        );
+        assert_eq!(find(&status).unwrap().last_transition_time, settled);
+
+        // Dropping the entries from the plan drops the condition.
+        set_host_secrets_waiting_condition(&mut status, None);
+        assert!(find(&status).is_none());
     }
 }

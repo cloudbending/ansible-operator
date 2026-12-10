@@ -1,0 +1,50 @@
+# Every host has its Secret from the start: each node gets its own file, once.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: converges
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: both hosts have a Secret
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                phase: Succeeded
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "False"
+        - script:
+            content: |
+              set -eu
+              # Each node holds its own Secret's content, and nobody else's.
+              test "$(node-exec ansible-e2e-worker cat /etc/e2e/app.conf)" = "token = worker"
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/app.conf)" = "token = worker2"
+              test "$(node-runs ansible-e2e-worker)" -eq 1
+              test "$(node-runs ansible-e2e-worker2)" -eq 1
+              # Nothing is listed as a problem, and each host recorded the digest it applied.
+              test -z "$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath='{.status.files[*].name}')"
+              for host in ansible-e2e-worker ansible-e2e-worker2; do
+                path="{.status.hostsStatus.$host"
+                current="$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath="$path.filesDigest}")"
+                applied="$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath="$path.lastAppliedFilesDigest}")"
+                test -n "$current"
+                test "$current" = "$applied"
+              done
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

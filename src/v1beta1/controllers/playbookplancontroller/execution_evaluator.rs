@@ -87,6 +87,27 @@ impl ExecutionHash {
     }
 }
 
+/// Whether a `OneShot` host that has a record is owed a run: the revision it last succeeded on is
+/// not the current one, **or** its own `hostSecrets` data changed since the run that last applied it.
+///
+/// One predicate for the two places that must agree: [`find_outdated_hosts`], which decides what a
+/// run targets, and `mappers::plan_awaits_node`, which decides whether a Node becoming `Ready` is
+/// worth waking the plan for. Two spellings of it would let a host be targeted and never woken, or
+/// woken and never targeted.
+///
+/// `filesDigest` counts only while it is set. The reconcile clears it on every host once the plan no
+/// longer has a `hostSecrets` entry, so dropping the entry does not re-run a converged fleet; adding
+/// one does, once, which is right because every host now has data it did not have before. A host
+/// whose data was deleted keeps its last digest and is not outdated: deleting a Secret re-runs
+/// nothing.
+///
+/// `Recurring` plans do not call this: they re-apply on every slot anyway, so a data change takes
+/// effect at the next one (`host_owes_slot` is deliberately untouched).
+pub fn host_needs_apply(entry: &v1beta1::HostStatus, current_hash: &str) -> bool {
+    entry.last_applied_hash != current_hash
+        || (entry.files_digest.is_some() && entry.files_digest != entry.last_applied_files_digest)
+}
+
 /// Returns an iterator over hosts where the PlaybookPlan needs to be (re)applied.
 pub fn find_outdated_hosts(
     status: &v1beta1::PlaybookPlanStatus,
@@ -107,8 +128,9 @@ pub fn find_outdated_hosts(
             return true;
         };
 
-        // Otherwise just compare the hashes
-        host_status.last_applied_hash != hash
+        // Otherwise the revision and the host's own data, through the predicate the Node watch
+        // shares.
+        host_needs_apply(host_status, &hash)
     });
 
     outdated_hosts.cloned().collect()
@@ -865,5 +887,92 @@ mod tests {
         let skewed = slot_status(&[("worker-1", Some("2025-08-13T02:59:59Z"), "1")]);
 
         assert!(find_hosts_owing_slot(&skewed, &ExecutionHash(1), window).is_empty());
+    }
+
+    fn host_with(hash: &str, files: Option<&str>, applied_files: Option<&str>) -> HostStatus {
+        HostStatus {
+            last_applied_hash: hash.into(),
+            files_digest: files.map(str::to_string),
+            last_applied_files_digest: applied_files.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// The one predicate behind a `OneShot` host's "owed a run" — the table the Node watch's mapper
+    /// is checked against in `mappers`.
+    #[test]
+    fn a_host_needs_a_run_when_its_revision_or_its_own_data_moved() {
+        for (hash, files, applied, expected, why) in [
+            ("1", None, None, false, "nothing moved, no hostSecrets"),
+            ("2", None, None, true, "a new revision"),
+            (
+                "1",
+                Some("d"),
+                Some("d"),
+                false,
+                "the data is what was applied",
+            ),
+            (
+                "1",
+                Some("d2"),
+                Some("d"),
+                true,
+                "the data changed since it was applied",
+            ),
+            (
+                "1",
+                Some("d"),
+                None,
+                true,
+                "data the host has never received",
+            ),
+            // The plan stopped using `hostSecrets`: the reconcile clears `filesDigest`, and a
+            // converged fleet must not re-run for it.
+            (
+                "1",
+                None,
+                Some("d"),
+                false,
+                "the entry was dropped from the plan",
+            ),
+            (
+                "2",
+                Some("d"),
+                Some("d"),
+                true,
+                "the revision still counts beside matching data",
+            ),
+        ] {
+            assert_eq!(
+                host_needs_apply(&host_with(hash, files, applied), "1"),
+                expected,
+                "{why}"
+            );
+        }
+    }
+
+    /// The target set and the wake set must not drift apart: `find_outdated_hosts` is built on the
+    /// predicate, host by host, and a data change makes exactly that host outdated.
+    #[test]
+    fn a_data_change_makes_exactly_that_host_outdated() {
+        let status = PlaybookPlanStatus {
+            eligible_hosts: vec![ResolvedHosts {
+                name: "nodes".into(),
+                hosts: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+                ..Default::default()
+            }],
+            hosts_status: Some(BTreeMap::from([
+                ("a".to_string(), host_with("1", Some("d"), Some("d"))),
+                ("b".to_string(), host_with("1", Some("d2"), Some("d"))),
+                ("c".to_string(), host_with("1", None, None)),
+            ])),
+            ..Default::default()
+        };
+
+        // `d` has no record at all, so it is owed regardless; `b` is owed for its data alone.
+        assert_eq!(
+            find_outdated_hosts(&status, &ExecutionHash(1)),
+            vec!["b".to_string(), "d".to_string()]
+        );
     }
 }

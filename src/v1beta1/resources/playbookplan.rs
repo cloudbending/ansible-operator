@@ -2,7 +2,7 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use crate::{
     utils::Condition,
-    v1beta1::{PositiveInt, ResolvedHosts, UnsignedInt},
+    v1beta1::{LabelSelector, PositiveInt, ResolvedHosts, UnsignedInt},
 };
 use chrono::{DateTime, FixedOffset};
 use chrono_tz::Tz;
@@ -373,9 +373,9 @@ pub struct PlaybookTemplate {
     /// Variables for the playbook
     pub variables: Option<Vec<PlaybookVariableSource>>,
 
-    /// Files for the playbook. Each entry is a `secretRef` or one Kubernetes volume source of a
-    /// type the restricted Pod Security Standard allows, or `image`; `hostPath` and other types
-    /// are refused.
+    /// Files for the playbook. Each entry is a `secretRef`, a `hostSecrets` selector, or one
+    /// Kubernetes volume source of a type the restricted Pod Security Standard allows, or `image`;
+    /// `hostPath` and other types are refused.
     #[schemars(with = "Option<Vec<FilesSourceSchema>>")]
     pub files: Option<Vec<FilesSource>>,
 
@@ -390,6 +390,24 @@ pub enum FilesSource {
     Secret {
         name: String,
         secret_ref: FilesSecretRef,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
+    },
+    /// One Secret per inventory host, picked up by label and bound to its host by an annotation —
+    /// see [`HostSecretsSource`].
+    ///
+    /// **Declared between `Secret` and `Other`, and the order is load-bearing.** The enum is
+    /// `untagged`, so serde tries the variants in order and `Other` accepts any object with a
+    /// `name`: placed after it, this variant would never be chosen. A `hostSecrets` field that does
+    /// not decode as a [`HostSecretsSource`] (an unknown operator, say) falls through to `Other` too,
+    /// and the reconciler then reports that specifically rather than as a generic volume error.
+    #[serde(rename_all = "camelCase")]
+    HostSecrets {
+        name: String,
+        host_secrets: HostSecretsSource,
+        /// Refused when non-empty: a `hostSecrets` entry is built by the operator from typed fields
+        /// only, so a sibling volume source would otherwise be a second, unvalidated way to name one
+        /// (INV-9).
         #[serde(flatten)]
         extra: BTreeMap<String, serde_json::Value>,
     },
@@ -426,6 +444,25 @@ impl JsonSchema for FilesSourceSchema {
             "x-kubernetes-preserve-unknown-fields": true
         })
     }
+}
+
+/// The selector behind a `hostSecrets` file entry: which Secrets in the plan's namespace are
+/// candidates to be bound to a host.
+///
+/// The Secrets are chosen by label and bound by annotation: each candidate names its inventory host
+/// in the `ansible.cloudbending.dev/host` annotation, and its keys are mounted under
+/// `files/<entry>/<host>/` for that host's run only. See the user guide for the rules a selector has
+/// to satisfy; the reconciler refuses one that breaks them.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct HostSecretsSource {
+    /// Picks the candidate Secrets. Needs at least one positive term (a non-empty `matchLabels`, or
+    /// an `In` or `Exists` expression), may not mention a label key in the operator's own
+    /// `ansible.cloudbending.dev` domain, and has to be valid label syntax.
+    pub selector: LabelSelector,
+    /// Refused when non-empty, so a misspelt or not-yet-known field is reported instead of silently
+    /// ignored by an operator that does not know it.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -524,6 +561,16 @@ pub struct PlaybookPlanStatus {
     pub last_rendered_generation: Option<i64>,
     pub conditions: Vec<PlaybookPlanCondition>,
     pub hosts_status: Option<BTreeMap<String, HostStatus>>,
+    /// Per `hostSecrets` entry, the hosts and Secrets that could not be bound, and only those.
+    /// Absent while every host of every entry has exactly one Secret. Sorted by entry name; each
+    /// list is sorted and shows at most the first 20 names, the `HostSecretsWaiting` condition
+    /// carrying the full counts.
+    ///
+    /// A list rather than a map keyed by entry, because the plan status is written as a JSON merge
+    /// patch: a list is replaced whole, so an entry that is resolved simply drops out, where a map
+    /// entry would stay on the server until something patched it to `null`.
+    #[serde(default)]
+    pub files: Option<Vec<FileEntryStatus>>,
     // `default` is required, not just nice-to-have: status patches are JSON Merge Patches, where
     // a `null` value deletes the key rather than setting it to null, so this key is genuinely
     // absent whenever `None`. `#[serde(with = ...)]` opts out of serde's usual missing-`Option`
@@ -602,6 +649,28 @@ pub struct PlaybookPlanStatus {
     pub retry_generation: u32,
 }
 
+/// What is wrong with one `hostSecrets` entry right now. Written only for an entry with a problem.
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntryStatus {
+    /// The entry's name, the directory its files are mounted under.
+    pub name: String,
+    /// Hosts of the plan that have no Secret yet, or only one with no keys. They are not run, use no
+    /// attempt, and wait.
+    #[serde(default)]
+    pub waiting_hosts: Vec<String>,
+    /// Secrets the selector picks that no run can use: no host annotation, or one naming a host the
+    /// plan does not target (or may not reach).
+    #[serde(default)]
+    pub unbound_secrets: Vec<String>,
+    /// Hosts that two or more Secrets name. Not run: the operator will not guess which one is right.
+    #[serde(default)]
+    pub conflicting_hosts: Vec<String>,
+    /// Hosts whose name cannot be a directory name, so no Secret can be mounted for them.
+    #[serde(default)]
+    pub invalid_hosts: Vec<String>,
+}
+
 #[derive(Deserialize, Serialize, Clone, Debug, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveRun {
@@ -677,6 +746,19 @@ pub struct HostStatus {
     /// with no version here is never labelled — see `node_labels`.
     #[serde(default)]
     pub applied_version: Option<String>,
+    /// The digest of this host's `hostSecrets` data as of the last reconcile, over every entry's
+    /// Secret (entry name, keys and values). Absent while the plan has no `hostSecrets` entry and
+    /// while the host has no record of its own yet.
+    ///
+    /// Kept in the status so the Node watch can tell, from the cached plan alone, that a host is
+    /// owed a run because its data changed. Written only when it changes.
+    #[serde(default)]
+    pub files_digest: Option<String>,
+    /// The `filesDigest` the last **successful** run applied to this host — moved by exactly the
+    /// outcome that moves `lastAppliedHash`, and taken from that run's own `Play`, not from the data
+    /// as it reads now. A `OneShot` host whose `filesDigest` differs from it is outdated.
+    #[serde(default)]
+    pub last_applied_files_digest: Option<String>,
     // See the `#[serde(default, ...)]` note on `PlaybookPlanStatus::next_run`.
     #[serde(default, with = "crate::v1beta1::resources::custom_rfc3339")]
     #[schemars(with = "Option<String>")]
@@ -1198,5 +1280,152 @@ spec:
             status.hosts_status.unwrap()["some-host"].last_transition_time,
             None
         );
+    }
+
+    fn files_entry(entry: serde_json::Value) -> FilesSource {
+        serde_json::from_value(entry).unwrap()
+    }
+
+    /// `FilesSource` is untagged, so a variant declared after `Other` would never be chosen.
+    #[test]
+    fn a_host_secrets_entry_is_decoded_as_one_and_not_swallowed_by_other() {
+        let source = files_entry(serde_json::json!({
+            "name": "nodeconf",
+            "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}}
+        }));
+        let FilesSource::HostSecrets {
+            name,
+            host_secrets,
+            extra,
+        } = source
+        else {
+            panic!("expected HostSecrets, got {source:?}");
+        };
+        assert_eq!(name, "nodeconf");
+        assert_eq!(host_secrets.selector.match_labels.unwrap()["a"], "b");
+        assert!(extra.is_empty() && host_secrets.extra.is_empty());
+    }
+
+    /// Nothing may sit beside a `hostSecrets` entry: the siblings are kept in `extra` so that the
+    /// reconciler can refuse them (INV-9), rather than dropped.
+    #[test]
+    fn a_host_secrets_entry_keeps_siblings_and_unknown_fields_to_be_refused() {
+        let FilesSource::HostSecrets { extra, .. } = files_entry(serde_json::json!({
+            "name": "x",
+            "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}},
+            "configMap": {"name": "cm"}
+        })) else {
+            panic!("expected HostSecrets");
+        };
+        assert!(extra.contains_key("configMap"));
+
+        let FilesSource::HostSecrets { host_secrets, .. } = files_entry(serde_json::json!({
+            "name": "x",
+            "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}, "selectr": {}}
+        })) else {
+            panic!("expected HostSecrets");
+        };
+        assert!(host_secrets.extra.contains_key("selectr"));
+
+        // `secretRef` comes first in the enum, so it wins, with `hostSecrets` left in `extra`, which
+        // `file_volume_is_usable` already refuses.
+        let FilesSource::Secret { extra, .. } = files_entry(serde_json::json!({
+            "name": "x",
+            "secretRef": {"name": "s"},
+            "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}}
+        })) else {
+            panic!("expected Secret");
+        };
+        assert!(extra.contains_key("hostSecrets"));
+    }
+
+    /// A `hostSecrets` that does not decode must not fail the PlaybookPlan list for every plan, and
+    /// is what an operator that predates the feature sees for a valid one.
+    #[test]
+    fn a_malformed_host_secrets_entry_lands_in_other_without_failing_the_plan() {
+        for host_secrets in [
+            serde_json::json!({"selector": {"matchExpressions": [{"key": "a", "operator": "Bogus"}]}}),
+            serde_json::json!({}),
+            serde_json::json!("nope"),
+            serde_json::json!({"selector": "nope"}),
+        ] {
+            let source = files_entry(serde_json::json!({"name": "x", "hostSecrets": host_secrets}));
+            let FilesSource::Other { extra, .. } = source else {
+                panic!("expected Other for {host_secrets}, got {source:?}");
+            };
+            assert!(extra.contains_key("hostSecrets"));
+        }
+
+        let mut plan = PlaybookPlan::new("web", PlaybookPlanSpec::default());
+        plan.metadata.namespace = Some("team".into());
+        let mut plan = serde_json::to_value(plan).unwrap();
+        plan["spec"]["template"]["files"] = serde_json::json!([
+            {"name": "good", "hostSecrets": {"selector": {"matchLabels": {"a": "b"}}}},
+            {"name": "bad", "hostSecrets": {"selector": {"matchExpressions": [{"key": "a", "operator": "Bogus"}]}}}
+        ]);
+        let list = serde_json::json!({"items": [plan.clone(), plan]});
+        let decoded: Vec<PlaybookPlan> = serde_json::from_value(list["items"].clone()).unwrap();
+        assert_eq!(decoded.len(), 2);
+    }
+
+    /// The admission schema stays free-form, so a stored `hostSecrets` entry reaches an older
+    /// operator, which reads it as `Other` and refuses it.
+    #[test]
+    fn the_crd_admits_a_host_secrets_entry_without_a_schema_of_its_own() {
+        use kube::CustomResourceExt as _;
+
+        let crd = serde_json::to_value(PlaybookPlan::crd()).unwrap();
+        let item = &crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+            ["template"]["properties"]["files"]["items"];
+        assert_eq!(item["x-kubernetes-preserve-unknown-fields"], true);
+        assert_eq!(item["required"], serde_json::json!(["name"]));
+    }
+
+    /// Records written before the feature carry none of the new fields.
+    #[test]
+    fn records_from_before_host_secrets_still_decode() {
+        let host: HostStatus = serde_json::from_value(serde_json::json!({
+            "lastAppliedHash": "abc",
+            "lastOutcome": "Succeeded"
+        }))
+        .unwrap();
+        assert_eq!(host.files_digest, None);
+        assert_eq!(host.last_applied_files_digest, None);
+
+        let status: PlaybookPlanStatus = serde_json::from_value(serde_json::json!({
+            "eligibleHosts": [],
+            "conditions": [],
+            "phase": "Pending",
+            "currentHash": "",
+            "lastRunNumber": 0
+        }))
+        .unwrap();
+        assert_eq!(status.files, None);
+
+        // `None` serializes as `null`, which is how a merge patch clears the field.
+        let serialized = serde_json::to_value(&status).unwrap();
+        assert!(serialized["files"].is_null());
+        let serialized = serde_json::to_value(&host).unwrap();
+        assert!(serialized["filesDigest"].is_null());
+        assert!(serialized["lastAppliedFilesDigest"].is_null());
+    }
+
+    /// The example in the guide's neighbour directory is the canonical shape of the field, so it has
+    /// to keep decoding as the variant it advertises rather than falling through to `Other`.
+    #[test]
+    fn the_host_secrets_example_decodes_as_a_host_secrets_entry() {
+        let example = include_str!("../../../examples/v1beta1/host-secrets.yaml");
+        let plan_document = example
+            .split("\n---\n")
+            .find(|document| document.contains("kind: PlaybookPlan"))
+            .unwrap();
+        let plan: PlaybookPlan = serde_saphyr::from_str(plan_document).unwrap();
+
+        let files = plan.spec.template.files.unwrap();
+        assert!(matches!(
+            files.as_slice(),
+            [FilesSource::HostSecrets { name, host_secrets, extra }]
+                if name == "nodeconf" && extra.is_empty() && host_secrets.extra.is_empty()
+        ));
     }
 }

@@ -326,9 +326,9 @@ spec:
                 properties:
                   files:
                     description: |-
-                      Files for the playbook. Each entry is a `secretRef` or one Kubernetes volume source of a
-                      type the restricted Pod Security Standard allows, or `image`; `hostPath` and other types
-                      are refused.
+                      Files for the playbook. Each entry is a `secretRef`, a `hostSecrets` selector, or one
+                      Kubernetes volume source of a type the restricted Pod Security Standard allows, or `image`;
+                      `hostPath` and other types are refused.
                     items:
                       properties:
                         name:
@@ -1127,6 +1127,59 @@ spec:
                   - name
                   type: object
                 type: array
+              files:
+                description: |-
+                  Per `hostSecrets` entry, the hosts and Secrets that could not be bound, and only those.
+                  Absent while every host of every entry has exactly one Secret. Sorted by entry name; each
+                  list is sorted and shows at most the first 20 names, the `HostSecretsWaiting` condition
+                  carrying the full counts.
+
+                  A list rather than a map keyed by entry, because the plan status is written as a JSON merge
+                  patch: a list is replaced whole, so an entry that is resolved simply drops out, where a map
+                  entry would stay on the server until something patched it to `null`.
+                items:
+                  description: >-
+                    What is wrong with one `hostSecrets` entry right now. Written only for an entry
+                    with a problem.
+                  properties:
+                    conflictingHosts:
+                      default: []
+                      description: "Hosts that two or more Secrets name. Not run: the operator will not guess which one is right."
+                      items:
+                        type: string
+                      type: array
+                    invalidHosts:
+                      default: []
+                      description: >-
+                        Hosts whose name cannot be a directory name, so no Secret can be mounted for
+                        them.
+                      items:
+                        type: string
+                      type: array
+                    name:
+                      description: The entry's name, the directory its files are mounted under.
+                      type: string
+                    unboundSecrets:
+                      default: []
+                      description: |-
+                        Secrets the selector picks that no run can use: no host annotation, or one naming a host the
+                        plan does not target (or may not reach).
+                      items:
+                        type: string
+                      type: array
+                    waitingHosts:
+                      default: []
+                      description: |-
+                        Hosts of the plan that have no Secret yet, or only one with no keys. They are not run, use no
+                        attempt, and wait.
+                      items:
+                        type: string
+                      type: array
+                  required:
+                  - name
+                  type: object
+                nullable: true
+                type: array
               hostsStatus:
                 additionalProperties:
                   properties:
@@ -1170,6 +1223,23 @@ spec:
 
                         Absent for a plan that provides nothing, and while the host has no recorded success. A host
                         with no version here is never labelled — see `node_labels`.
+                      nullable: true
+                      type: string
+                    filesDigest:
+                      description: |-
+                        The digest of this host's `hostSecrets` data as of the last reconcile, over every entry's
+                        Secret (entry name, keys and values). Absent while the plan has no `hostSecrets` entry and
+                        while the host has no record of its own yet.
+
+                        Kept in the status so the Node watch can tell, from the cached plan alone, that a host is
+                        owed a run because its data changed. Written only when it changes.
+                      nullable: true
+                      type: string
+                    lastAppliedFilesDigest:
+                      description: |-
+                        The `filesDigest` the last **successful** run applied to this host — moved by exactly the
+                        outcome that moves `lastAppliedHash`, and taken from that run's own `Play`, not from the data
+                        as it reads now. A `OneShot` host whose `filesDigest` differs from it is outdated.
                       nullable: true
                       type: string
                     lastAppliedHash:

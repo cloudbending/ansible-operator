@@ -22,6 +22,17 @@ pub const PLAY_UID_ANNOTATION: &str = "ansible.cloudbending.dev/play-uid";
 /// drifting from its source.
 pub const RETRY_ANNOTATION: &str = "ansible.cloudbending.dev/retry";
 
+/// Annotation on a tenant Secret binding it to one inventory host for a `hostSecrets` file entry.
+/// The value is the host's name as the inventory renders it. Read, never selected on: annotations
+/// cannot be selected server-side, which is why it can carry a Node name of any length.
+pub const HOST_SECRET_ANNOTATION: &str = "ansible.cloudbending.dev/host";
+
+/// The label-key domain the operator owns: its own labels and annotations all live under it, and the
+/// Node labels a `provides` plan publishes live under a `<namespace>.plan.` prefix of it. A
+/// `hostSecrets` selector may not mention a key here (INV-10), and a Secret carrying one is the
+/// operator's, never a tenant's.
+pub const OPERATOR_DOMAIN: &str = "ansible.cloudbending.dev";
+
 pub const COMPONENT: &str = "ansible.cloudbending.dev/component";
 pub const MANAGED_SSH_PROXY_COMPONENT: &str = "managed-ssh-proxy";
 pub const PLAYBOOK_COMPONENT: &str = "playbook";

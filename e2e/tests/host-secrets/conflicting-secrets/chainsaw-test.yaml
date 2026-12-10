@@ -1,0 +1,63 @@
+# Two Secrets for one host: the operator does not guess, the host does not run, the rest carries on.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: conflicting-secrets
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: two Secrets claim one host
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - apply: { file: secret-worker2-duplicate.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                files:
+                  - name: nodeconf
+                    conflictingHosts: [ansible-e2e-worker2]
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "True"
+        - script:
+            content: |
+              set -eu
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+              names="$(kubectl get jobs -n "$NAMESPACE" -o jsonpath='{.items[*].spec.template.spec.volumes[*].projected.sources[*].secret.name}')"
+              if echo "$names" | grep -qw -e conf-worker2 -e conf-worker2-duplicate; then echo "must not be mounted: -e conf-worker2 -e conf-worker2-duplicate" >&2; exit 1; fi
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
+    - name: one of them is removed
+      try:
+        - delete:
+            ref: { apiVersion: v1, kind: Secret, name: conf-worker2-duplicate }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                hostsStatus:
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "False"
+        - script:
+            content: |
+              set -eu
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/app.conf)" = "token = worker2"
+              test "$(node-runs ansible-e2e-worker)" -eq 1
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

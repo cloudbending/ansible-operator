@@ -465,6 +465,7 @@ mod tests {
             applied_at: applied_at.map(at),
             applied_version: version.map(str::to_string),
             last_transition_time: Some(at("2026-01-01T00:00:00Z")),
+            ..Default::default()
         }
     }
 

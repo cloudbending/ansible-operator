@@ -1,0 +1,8 @@
+# The kind node image plus python3. Ansible runs its modules with the *target's* Python, and recent
+# kindest/node images no longer ship one (v1.35.0 did; v1.37.0 does not). Everything else a run
+# needs on a node (nsenter, a shell) is already in the image.
+ARG NODE_IMAGE
+FROM ${NODE_IMAGE}
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 \
+ && rm -rf /var/lib/apt/lists/*

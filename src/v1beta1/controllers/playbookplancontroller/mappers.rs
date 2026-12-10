@@ -8,8 +8,10 @@ use tracing::debug;
 use crate::v1beta1::{
     self, ClusterInventory, ExecutionMode, HostOutcome, InventoryRef, NodeAccessPolicy, Phase,
     StaticInventory,
+    controllers::nodeselector::selector_matches_fail_closed,
+    labels,
     playbookplancontroller::{
-        execution_evaluator, node_readiness, node_recreation, reconciler, status,
+        execution_evaluator, host_secrets, node_readiness, node_recreation, reconciler, status,
     },
 };
 
@@ -287,9 +289,15 @@ fn plan_awaits_node(
                 return false;
             }
 
+            // The predicate the run's target set is built from (`find_outdated_hosts`), so a host is
+            // woken for exactly the reasons it would be run for: a changed revision, or changed
+            // `hostSecrets` data. Without it a host made outdated by a data change and held for an
+            // unready Node would sleep until the hourly requeue once the Node came back. The outcome
+            // filter stays here: it is about what a Node's heartbeat can fix, which only a wake-up
+            // has to ask.
             let owed = entry.is_none_or(|host| {
                 replaced_machine
-                    || (host.last_applied_hash != status.current_hash
+                    || (execution_evaluator::host_needs_apply(host, &status.current_hash)
                         && !matches!(
                             host.last_outcome,
                             HostOutcome::Failed | HostOutcome::NotReached | HostOutcome::Incomplete
@@ -353,13 +361,95 @@ pub fn secret_to_affected_playbookplans(
     static_inventory_reader: Arc<Store<StaticInventory>>,
 ) -> impl Fn(Secret) -> Vec<ObjectRef<v1beta1::PlaybookPlan>> {
     let by_reference = secret_to_playbookplans(Arc::clone(&playbookplan_reader));
+    let by_host_binding = host_secret_to_playbookplans(Arc::clone(&playbookplan_reader));
     let by_ssh_key = ssh_secret_to_playbookplans(playbookplan_reader, static_inventory_reader);
 
     move |secret| {
         let mut affected = by_reference(secret.clone());
+        affected.extend(by_host_binding(secret.clone()));
         affected.extend(by_ssh_key(secret));
         affected
     }
+}
+
+/// Returns a closure that maps a Secret to the PlaybookPlans whose `hostSecrets` selector picks it,
+/// or picked it a moment ago.
+///
+/// Both halves are needed, and both are answerable from the event and the cached plan alone — a
+/// mapper may be wrong in the direction of waking a plan that finds nothing to do, since the
+/// reconcile it schedules re-lists everything live, but not in the direction of staying asleep:
+///
+///   - **is mine**: the Secret's labels satisfy a selector of the plan now. Covers creation, update
+///     and deletion (a delete reaches the mapper with the last known object).
+///   - **was mine**: the Secret's host annotation names a host whose record already has a files
+///     digest. Covers `kubectl label secret … part-of-`, which leaves the Secret matching nothing
+///     while a host still depends on its data. A label and the annotation removed in one update is
+///     not caught until the next reconcile; accepted.
+///
+/// Operator-owned Secrets never wake a plan, whatever their labels say: they are never candidates
+/// (INV-10), and the per-run client-certificate Secret in particular is created and deleted on every
+/// run of every plan.
+pub fn host_secret_to_playbookplans(
+    playbookplan_reader: Arc<Store<v1beta1::PlaybookPlan>>,
+) -> impl Fn(Secret) -> Vec<ObjectRef<v1beta1::PlaybookPlan>> {
+    move |secret| {
+        if host_secrets::is_operator_owned(&secret) {
+            return Vec::new();
+        }
+        let secret_name = secret.metadata.name.as_deref().unwrap_or_default();
+
+        playbookplan_reader
+            .state()
+            .iter()
+            .filter(|plan| plan.metadata.namespace == secret.metadata.namespace)
+            .filter(|plan| plan_picks_host_secret(plan, &secret))
+            .map(|plan| ObjectRef::from(&**plan))
+            .inspect(|obj_ref| {
+                debug!("Reconcile of {obj_ref} triggered by host Secret {secret_name}");
+            })
+            .collect::<Vec<_>>()
+    }
+}
+
+/// Whether `plan` has a `hostSecrets` entry whose selector picks `secret` now, or applied files
+/// bound to the host `secret` is annotated for. The plan and the Secret are taken to be in one
+/// namespace, and the Secret not to be operator-owned; the caller asks.
+fn plan_picks_host_secret(plan: &v1beta1::PlaybookPlan, secret: &Secret) -> bool {
+    let selectors: Vec<&v1beta1::LabelSelector> = plan
+        .spec
+        .template
+        .files
+        .iter()
+        .flatten()
+        .filter_map(|source| match source {
+            v1beta1::FilesSource::HostSecrets { host_secrets, .. } => Some(&host_secrets.selector),
+            _ => None,
+        })
+        .collect();
+    if selectors.is_empty() {
+        return false;
+    }
+
+    let secret_labels = secret.metadata.labels.clone().unwrap_or_default();
+    // Only a selector the reconcile would itself accept: one it refuses selects nothing there, and
+    // waking the plan for it would only make it fail again.
+    let is_mine = selectors.into_iter().any(|selector| {
+        host_secrets::to_label_selector(selector).is_ok()
+            && selector_matches_fail_closed(&secret_labels, selector)
+    });
+    if is_mine {
+        return true;
+    }
+
+    secret
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(labels::HOST_SECRET_ANNOTATION))
+        .and_then(|host| plan.status.as_ref()?.hosts_status.as_ref()?.get(host))
+        .is_some_and(|entry| {
+            entry.files_digest.is_some() || entry.last_applied_files_digest.is_some()
+        })
 }
 
 /// Returns a closure that maps a Secret holding SSH key material to the PlaybookPlans an SSH key
@@ -1287,5 +1377,225 @@ mod tests {
             "node-a",
             at("2026-01-01T09:00:00Z"),
         ));
+    }
+
+    /// The Node watch's wake set and the run's target set (`find_outdated_hosts`) share one
+    /// predicate, `execution_evaluator::host_needs_apply`. The mapper alone adds the outcome filter,
+    /// which is about what a Node's heartbeat can fix and not about whether the host is owed a run;
+    /// with it factored out the mapper must agree with the predicate on every row.
+    #[test]
+    fn the_node_watch_wakes_for_exactly_the_hosts_a_run_would_target() {
+        for plan_hash in ["abc", "other"] {
+            for files in [None, Some("d1"), Some("d2")] {
+                for applied in [None, Some("d1")] {
+                    for outcome in [
+                        HostOutcome::Succeeded,
+                        HostOutcome::Unreachable,
+                        HostOutcome::Unknown,
+                        HostOutcome::Failed,
+                        HostOutcome::NotReached,
+                        HostOutcome::Incomplete,
+                    ] {
+                        let entry = crate::v1beta1::HostStatus {
+                            last_applied_hash: "abc".into(),
+                            last_outcome: outcome.clone(),
+                            files_digest: files.map(str::to_string),
+                            last_applied_files_digest: applied.map(str::to_string),
+                            ..Default::default()
+                        };
+                        let mut plan = plan_awaiting("node-a", entry);
+                        plan.status.as_mut().unwrap().current_hash = plan_hash.into();
+
+                        let status = plan.status.as_ref().unwrap();
+                        let owed = execution_evaluator::host_needs_apply(
+                            &status.hosts_status.as_ref().unwrap()["node-a"],
+                            &status.current_hash,
+                        );
+
+                        let heartbeat_can_fix = !matches!(
+                            outcome,
+                            HostOutcome::Failed | HostOutcome::NotReached | HostOutcome::Incomplete
+                        );
+                        assert_eq!(
+                            plan_awaits_node(&plan, &unreplaced_node(), "node-a"),
+                            owed && heartbeat_can_fix,
+                            "hash {plan_hash}, digest {files:?}/{applied:?}, {outcome:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The wake gap: a host made outdated by a data change, held back because its Node is not
+    /// `Ready`, is woken when the Node comes back. The mapper answers from the cached plan alone,
+    /// which is why the desired digest is kept in the status.
+    #[test]
+    fn a_data_change_is_woken_for_when_the_node_returns() {
+        let mut converged = host("abc", HostOutcome::Succeeded);
+        converged.files_digest = Some("d1".into());
+        converged.last_applied_files_digest = Some("d1".into());
+        let plan = plan_awaiting("node-a", converged.clone());
+        assert!(!plan_awaits_node(&plan, &unreplaced_node(), "node-a"));
+
+        // The reconcile saw new data and recorded it; the Node was not Ready, so no run started.
+        converged.files_digest = Some("d2".into());
+        let plan = plan_awaiting("node-a", converged);
+        assert!(plan_awaits_node(&plan, &unreplaced_node(), "node-a"));
+    }
+
+    /// A host waiting for its Secret is out of `eligibleHosts`, so its Node's heartbeats wake
+    /// nothing: nothing a Node can supply clears that wait.
+    #[test]
+    fn a_host_waiting_for_its_secret_does_not_wake_the_plan_through_its_node() {
+        let plan = plan_with_status(v1beta1::PlaybookPlanStatus {
+            // `node-b` is waiting, so the reconcile left it out.
+            eligible_hosts: eligible(&["node-a"]),
+            current_hash: "abc".into(),
+            ..Default::default()
+        });
+
+        assert!(plan_awaits_node(&plan, &unreplaced_node(), "node-a"));
+        assert!(!plan_awaits_node(&plan, &unreplaced_node(), "node-b"));
+    }
+
+    fn host_secrets_plan(namespace: &str) -> PlaybookPlan {
+        let mut plan = PlaybookPlan::new("web", PlaybookPlanSpec::default());
+        plan.metadata.namespace = Some(namespace.into());
+        plan.spec.template.files = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "nodeconf",
+                "hostSecrets": {"selector": {"matchLabels": {"part-of": "node-config"}}}
+            }))
+            .unwrap(),
+        ]);
+        plan
+    }
+
+    fn secret_in(namespace: &str, labels: &[(&str, &str)], annotations: &[(&str, &str)]) -> Secret {
+        let map = |pairs: &[(&str, &str)]| {
+            (!pairs.is_empty()).then(|| {
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            })
+        };
+        Secret {
+            metadata: kube::core::ObjectMeta {
+                name: Some("node-a-config".into()),
+                namespace: Some(namespace.into()),
+                labels: map(labels),
+                annotations: map(annotations),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_secret_the_selector_picks_wakes_the_plan_in_its_own_namespace_only() {
+        let plan = host_secrets_plan("team");
+        let matching = secret_in("team", &[("part-of", "node-config")], &[]);
+
+        assert!(plan_picks_host_secret(&plan, &matching));
+        assert!(
+            !plan_picks_host_secret(&plan, &secret_in("team", &[("part-of", "other")], &[])),
+            "a Secret the selector does not pick"
+        );
+        assert!(!plan_picks_host_secret(&plan, &secret_in("team", &[], &[])));
+
+        // A plan without `hostSecrets` is never woken by one.
+        let mut plain = PlaybookPlan::new("web", PlaybookPlanSpec::default());
+        plain.metadata.namespace = Some("team".into());
+        assert!(!plan_picks_host_secret(&plain, &matching));
+    }
+
+    /// The closure is what the controller runs: namespace and the operator-owned filter are its own.
+    #[test]
+    fn the_host_secret_mapper_filters_by_namespace_and_by_owner() {
+        let mut writer = kube::runtime::reflector::store::Writer::<PlaybookPlan>::default();
+        let plans = writer.as_reader();
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::Init);
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::InitApply(
+            host_secrets_plan("team"),
+        ));
+        writer.apply_watcher_event(&kube::runtime::watcher::Event::InitDone);
+        let mapper = host_secret_to_playbookplans(Arc::new(plans));
+
+        let matching = secret_in("team", &[("part-of", "node-config")], &[]);
+        assert_eq!(mapper(matching.clone()).len(), 1);
+        assert!(
+            mapper(secret_in("other", &[("part-of", "node-config")], &[])).is_empty(),
+            "another namespace"
+        );
+
+        // Operator-owned: never wakes a plan, even though its labels satisfy the selector. The A3
+        // client-certificate Secret is created and deleted on every run of every plan.
+        let mut owned = matching.clone();
+        owned
+            .metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert(labels::RUN_ID.into(), "run-1".into());
+        assert!(mapper(owned).is_empty());
+    }
+
+    /// `kubectl label secret … part-of-`: the Secret no longer matches, but a host still depends on
+    /// its data, so the plan has to hear about it.
+    #[test]
+    fn a_secret_that_was_picked_still_wakes_the_plan_for_a_host_with_recorded_data() {
+        let mut plan = host_secrets_plan("team");
+        let unlabelled = secret_in("team", &[], &[(labels::HOST_SECRET_ANNOTATION, "node-a")]);
+
+        assert!(
+            !plan_picks_host_secret(&plan, &unlabelled),
+            "no record of the host having data, and no label: nothing to wake for"
+        );
+
+        let mut entry = crate::v1beta1::HostStatus::default();
+        plan.status = Some(v1beta1::PlaybookPlanStatus {
+            hosts_status: Some(std::collections::BTreeMap::from([(
+                "node-a".to_string(),
+                entry.clone(),
+            )])),
+            ..Default::default()
+        });
+        assert!(
+            !plan_picks_host_secret(&plan, &unlabelled),
+            "an entry without a digest has no data to protect"
+        );
+
+        for (files, applied) in [(Some("d"), None), (None, Some("d"))] {
+            entry.files_digest = files.map(str::to_string);
+            entry.last_applied_files_digest = applied.map(str::to_string);
+            plan.status.as_mut().unwrap().hosts_status =
+                Some(std::collections::BTreeMap::from([(
+                    "node-a".to_string(),
+                    entry.clone(),
+                )]));
+            assert!(plan_picks_host_secret(&plan, &unlabelled));
+        }
+
+        // The annotation names another host: this Secret is none of node-a's business.
+        let elsewhere = secret_in("team", &[], &[(labels::HOST_SECRET_ANNOTATION, "node-z")]);
+        assert!(!plan_picks_host_secret(&plan, &elsewhere));
+    }
+
+    /// A selector the reconcile would refuse picks nothing there, so it must not wake the plan.
+    #[test]
+    fn a_selector_the_reconcile_refuses_wakes_nothing() {
+        let mut plan = PlaybookPlan::new("web", PlaybookPlanSpec::default());
+        plan.metadata.namespace = Some("team".into());
+        plan.spec.template.files = Some(vec![
+            serde_json::from_value(serde_json::json!({
+                "name": "nodeconf",
+                "hostSecrets": {"selector": {"matchLabels": {"ansible.cloudbending.dev/run-id": "x"}}}
+            }))
+            .unwrap(),
+        ]);
+        let secret = secret_in("team", &[("ansible.cloudbending.dev/run-id", "x")], &[]);
+        assert!(!plan_picks_host_secret(&plan, &secret));
     }
 }

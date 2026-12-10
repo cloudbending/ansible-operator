@@ -9,3 +9,5 @@ skills-lock.json
 .claude/
 /docs/book/
 __pycache__/
+/e2e/report/
+/e2e/logs/

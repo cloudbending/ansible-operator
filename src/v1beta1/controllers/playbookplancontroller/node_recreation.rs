@@ -192,6 +192,7 @@ mod tests {
             applied_at: claimed_at.map(at),
             applied_version: Some("1.4.2".into()),
             last_transition_time: Some(at("2026-01-01T00:00:00Z")),
+            ..Default::default()
         }
     }
 
