@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# How many times the test playbook ran on a node: `node-runs <node>`. Zero when it never did.
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+"$ENGINE" exec "$1" sh -c 'if [ -f /etc/e2e/runs ]; then wc -l < /etc/e2e/runs; else echo 0; fi' | tr -d ' '

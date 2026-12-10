@@ -1,0 +1,29 @@
+# The plan most host-secrets tests apply: one `hostSecrets` entry, `nodeconf`, picking the Secrets
+# labelled part-of=e2e. The playbook copies each node's own file to /etc/e2e/app.conf and appends a
+# line to /etc/e2e/runs, which is how a test knows which nodes a run touched.
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: host-secrets
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels:
+              app.kubernetes.io/part-of: e2e
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.file: { path: /etc/e2e, state: directory, mode: "0755" }
+          - ansible.builtin.copy:
+              src: "files/nodeconf/{{ inventory_hostname }}/app.conf"
+              dest: /etc/e2e/app.conf
+              mode: "0600"
+          - ansible.builtin.shell: echo run >> /etc/e2e/runs
+            changed_when: true

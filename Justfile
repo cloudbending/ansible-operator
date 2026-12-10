@@ -51,6 +51,26 @@ lint-python:
 # docs.
 check: build test test-python clippy lint-python docs apidoc
 
+# End-to-end tests (kind + Chainsaw, see e2e/README.md). Not part of `check`: they need a container
+# engine, a cluster and several minutes.
+#
+# Create the kind cluster, build and load the images, install the operator.
+e2e-up:
+    e2e/bin/up
+
+# Rebuild only the operator image and restart it, for the edit-and-test loop.
+e2e-reload:
+    e2e/bin/up --operator-only
+
+# Run the end-to-end tests against that cluster. To pick tests or set Chainsaw options call
+# e2e/bin/test directly, e.g. `e2e/bin/test --include-test-regex wait-then-run`.
+e2e:
+    e2e/bin/test
+
+# Delete the kind cluster.
+e2e-down:
+    e2e/bin/down
+
 # Dump all CRDs (PlaybookPlan, Play, ClusterInventory, StaticInventory, NodeAccessPolicy) to stdout.
 crds:
     cargo run --quiet -- crds

@@ -44,7 +44,7 @@ jobs:
           test "$parent_version" = "$dependency_version"
           test "$parent_version" = "$crds_version"
 
-      # Here rather than at publish time: `compile` needs this job, so a tag that does not match the
+      # Here rather than at publish time: `push` needs this job, so a tag that does not match the
       # committed versions fails before an image is pushed and signed under it.
       - name: Verify release version
         if: startsWith(github.ref, 'refs/tags/v')
@@ -160,12 +160,11 @@ jobs:
         with:
           path: docs/book
 
-  # Release build. Only runs for real releases (v*.*.* tags) or an explicit manual build —
-  # `cargo build --release` never runs on ordinary commits. Compiled in bookworm so the
-  # binary's glibc matches the distroless/cc-debian12 runtime it is COPY'd into.
+  # Release build, on every run: the end-to-end tests below exercise this very binary, so what they
+  # prove is about what a release ships. Compiled in bookworm so the binary's glibc matches the
+  # distroless/cc-debian12 runtime it is COPY'd into. Not gated on the checks above: they run in
+  # parallel, and nothing is published until `push` has seen all of them pass.
   compile:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [test, test-python, chart, docs]
     runs-on: ubuntu-latest
 
     container:
@@ -186,26 +185,16 @@ jobs:
           path: target/release/ansible-operator
           if-no-files-found: error
 
-  # Build and push the container image from the prebuilt binary. Gated to the same events
-  # as `compile`, so it never runs (or pushes) on PRs or plain main pushes.
+  # Build the container image from the prebuilt binary, on every run, and keep it as an archive
+  # instead of pushing it: `e2e` tests this image and `push` publishes this image, so the bytes
+  # that were tested are the bytes that ship. Needs no registry access, so it also runs for pull
+  # requests from forks.
   build:
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     needs: [compile]
 
-    env:
-      REGISTRY: ghcr.io
-      IMAGE_NAME: ${{ github.repository }}
-
-    permissions:
-      contents: read
-      packages: write
-      # This is used to complete the identity challenge
-      # with sigstore/fulcio when signing release tags.
-      id-token: write
-
     # The development chart's version suffix, and the image tag it defaults to through its
-    # appVersion. Computed once here so the chart can never name a tag this job did not push.
+    # appVersion. Computed once here so the chart can never name a tag `push` did not push.
     outputs:
       short_sha: ${{ steps.sha.outputs.short_sha }}
       image_tag: ${{ steps.sha.outputs.image_tag }}
@@ -228,6 +217,115 @@ jobs:
           name: application
           path: target/release/
 
+      # https://github.com/docker/setup-buildx-action
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The registry tags are not known here (they belong to `push`), but the labels are: they
+      # describe the source, not the destination.
+      # https://github.com/docker/metadata-action
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+
+      # `ansible-operator:e2e` is the name e2e/bin/up looks for.
+      # https://github.com/docker/build-push-action
+      - name: Build the image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          file: Containerfile
+          context: .
+          push: false
+          tags: ansible-operator:e2e
+          labels: ${{ steps.meta.outputs.labels }}
+          outputs: type=docker,dest=${{ runner.temp }}/operator-image.tar
+
+      - name: Upload the image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: operator-image
+          path: ${{ runner.temp }}/operator-image.tar
+          if-no-files-found: error
+          # Only the jobs of this run need it.
+          retention-days: 1
+
+  # End-to-end tests (see e2e/README.md): a kind cluster running the image built above, and
+  # Chainsaw tests that drive real PlaybookPlans against two worker nodes. The same scripts run on
+  # a developer machine, so a failure here reproduces with `e2e/bin/up && e2e/bin/test`.
+  e2e:
+    runs-on: ubuntu-latest
+    needs: [build]
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: operator-image
+          path: ${{ runner.temp }}
+
+      # kind and Chainsaw at the versions in e2e/versions.env, checksum-verified. kubectl, Helm and
+      # Docker come with the runner image.
+      - name: Install kind and Chainsaw
+        run: |
+          e2e/bin/install-tools "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      # Cluster, the image from `build` loaded into the nodes, operator installed from ./chart.
+      - name: Create the cluster and install the operator
+        env:
+          E2E_OPERATOR_IMAGE_TAR: ${{ runner.temp }}/operator-image.tar
+        run: e2e/bin/up
+
+      - name: Run the tests
+        run: |
+          mkdir -p e2e/report
+          e2e/bin/test --report-format JUNIT-TEST --report-path e2e/report
+
+      - name: Collect cluster logs
+        if: failure()
+        run: kind export logs e2e/logs --name ansible-e2e
+
+      - name: Upload the report and logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-diagnostics
+          path: |
+            e2e/report
+            e2e/logs
+          if-no-files-found: ignore
+
+  # Publish the image `e2e` tested. Only for real releases (v*.*.* tags) or an explicit manual
+  # build, and only once every check has passed: nothing is pushed, let alone signed, for a commit
+  # whose tests fail.
+  push:
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    needs: [build, e2e, test, test-python, chart, docs]
+    runs-on: ubuntu-latest
+
+    env:
+      REGISTRY: ghcr.io
+      IMAGE_NAME: ${{ github.repository }}
+
+    permissions:
+      contents: read
+      packages: write
+      # This is used to complete the identity challenge
+      # with sigstore/fulcio when signing release tags.
+      id-token: write
+
+    steps:
+      - name: Download the image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: operator-image
+          path: ${{ runner.temp }}
+
       # Install the cosign tool only for real releases (signing is release-only).
       # https://github.com/sigstore/cosign-installer
       - name: Install cosign
@@ -235,12 +333,6 @@ jobs:
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab #v4.1.4
         with:
           cosign-release: "v2.2.4"
-
-      # Set up BuildKit Docker container builder to be able to build
-      # multi-platform images and export cache
-      # https://github.com/docker/setup-buildx-action
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Login against a Docker registry
       # https://github.com/docker/login-action
@@ -251,7 +343,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
+      # Extract metadata (tags) for Docker
       # https://github.com/docker/metadata-action
       - name: Extract Docker metadata
         id: meta
@@ -262,19 +354,25 @@ jobs:
             type=semver,pattern={{version}}
             type=ref,event=branch
             type=ref,event=pr
-            type=raw,value=${{ steps.sha.outputs.image_tag }},enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
+            type=raw,value=${{ needs.build.outputs.image_tag }},enable=${{ !startsWith(github.ref, 'refs/tags/v') }}
 
-      # Build and push Docker image with Buildx
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        id: build-and-push
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          file: Containerfile
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+      # Retag the loaded image and push each tag. Every tag points at the same manifest, so the
+      # digest of the last push is the digest of all of them.
+      - name: Push the image
+        id: push
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+          IMAGE_ARCHIVE: ${{ runner.temp }}/operator-image.tar
+        run: |
+          docker load --input "$IMAGE_ARCHIVE"
+          digest=""
+          while read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker tag ansible-operator:e2e "$tag"
+            digest="$(docker push "$tag" | sed -n 's/.*digest: \(sha256:[0-9a-f]*\).*/\1/p' | tail -n1)"
+          done <<< "$TAGS"
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       # Sign the resulting Docker image digest but only for tags.
       # This will only write to the public Rekor transparency log when the Docker
@@ -286,7 +384,7 @@ jobs:
         env:
           # https://docs.github.com/en/actions/security-guides/security-hardening-for-github-actions#using-an-intermediate-environment-variable
           TAGS: ${{ steps.meta.outputs.tags }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
+          DIGEST: ${{ steps.push.outputs.digest }}
         # This step uses the identity token to provision an ephemeral certificate
         # against the sigstore community Fulcio instance.
         run: echo "${TAGS}" | xargs -I {} cosign sign --yes "{}@${DIGEST}"
@@ -303,7 +401,7 @@ jobs:
   # development build if both lived side by side.
   publish-chart:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    needs: [build, chart]
+    needs: [build, push, chart]
     runs-on: ubuntu-latest
 
     permissions:

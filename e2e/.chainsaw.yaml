@@ -1,0 +1,22 @@
+# Chainsaw settings for the e2e suite. Run through `just e2e` (not yet written), which puts
+# e2e/bin on PATH: the tests call `node-exec` by name.
+apiVersion: chainsaw.kyverno.io/v1alpha2
+kind: Configuration
+metadata:
+  name: ansible-operator-e2e
+spec:
+  timeouts:
+    apply: 30s
+    # A convergence is a reconcile, a proxy pod, a Job pod and an Ansible run: 14 s on a warm
+    # kind cluster, far longer on a cold one.
+    assert: 240s
+    cleanup: 120s
+    delete: 60s
+    error: 60s
+    exec: 120s
+  execution:
+    # The suites share two nodes and one operator process.
+    parallel: 1
+    failFast: true
+  cleanup:
+    skipDelete: false

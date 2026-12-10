@@ -1,0 +1,11 @@
+# Cluster for the end-to-end tests: one control plane and two workers, because `hostSecrets` is
+# about one Secret per host (one host ready while another waits; a change that reaches only one).
+# The cluster name is fixed so Node names are predictable: `ansible-e2e-worker`,
+# `ansible-e2e-worker2`.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: ansible-e2e
+nodes:
+  - role: control-plane
+  - role: worker
+  - role: worker

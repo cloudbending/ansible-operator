@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+# Create the kind cluster, build and load the images, and install the operator. Safe to run again:
+# every stage skips or refreshes what exists.
+#
+#   e2e/bin/up                   whole setup
+#   e2e/bin/up --operator-only   rebuild the operator image and restart it (the edit-test loop)
+#
+#   E2E_PROXY_IMAGE=local   build Containerfile.sshd and use it, instead of the chart's pinned image
+#   E2E_OPERATOR_IMAGE_TAR=<file>
+#                           test the image in this archive (it must be tagged ansible-operator:e2e)
+#                           instead of compiling one; CI passes the image its build job produced
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+cd "$REPO_DIR"
+
+operator_only=false
+case "${1:-}" in
+    "") ;;
+    --operator-only) operator_only=true ;;
+    *) die "usage: e2e/bin/up [--operator-only]" ;;
+esac
+
+require_tools "$ENGINE" kind kubectl helm
+if [[ "$ENGINE" == podman ]]; then
+    have="$(kind version | sed -E 's/^kind v([0-9.]+).*/\1/')"
+    version_at_least "$have" "${KIND_VERSION#v}" \
+        || die "kind $have cannot list clusters under Podman 6; need ${KIND_VERSION} or newer"
+fi
+
+# Put an image of the host's engine into the worker nodes. `kind load` is the way, with one known
+# failure: when Docker stores images with containerd (the default on current installs), a pulled
+# multi-platform image is saved with an index that names the other platforms' blobs and holds none
+# of them, and kind imports with --all-platforms, so ctr stops at the first missing blob
+# (kind#3795). Then the same import runs without that flag, which asks for this node's platform only.
+load_into_nodes() {
+    local image="$1" node
+    if kind load docker-image "$image" --name "$CLUSTER" --nodes "$WORKERS"; then
+        return
+    fi
+    echo "kind load failed for $image; importing it into the nodes for their own platform only"
+    for node in ${WORKERS//,/ }; do
+        "$ENGINE" save "$image" \
+            | "$ENGINE" exec --privileged -i "$node" \
+                ctr --namespace=k8s.io images import --digests --snapshotter=overlayfs -
+    done
+}
+
+# The operator image CI already built: the same bytes that are pushed if the tests pass.
+load_operator_image() {
+    stage "operator image (loaded from $E2E_OPERATOR_IMAGE_TAR)"
+    test -f "$E2E_OPERATOR_IMAGE_TAR" || die "no such image archive: $E2E_OPERATOR_IMAGE_TAR"
+    "$ENGINE" load -q -i "$E2E_OPERATOR_IMAGE_TAR" > /dev/null
+    "$ENGINE" image inspect ansible-operator:e2e > /dev/null \
+        || die "$E2E_OPERATOR_IMAGE_TAR does not hold an image tagged ansible-operator:e2e"
+    load_into_nodes ansible-operator:e2e
+    stage_done
+}
+
+build_operator_image() {
+    if [[ -n "${E2E_OPERATOR_IMAGE_TAR:-}" ]]; then
+        load_operator_image
+        return
+    fi
+    stage "operator image (compiled in bookworm: the binary must match distroless/cc-debian12's glibc)"
+    # The Containerfile copies target/release/ansible-operator, so the binary goes into a throw-away
+    # build context. Cargo's target directory is a named volume, so no root-owned files land in the
+    # checkout; the binary comes out on stdout rather than through a bind mount, because a
+    # container's root cannot always write into a host directory (SELinux, user-namespace mapping).
+    # Release profile minus LTO: the release build's link step is far too slow for a test loop.
+    local ctx
+    ctx="$(mktemp -d)"
+    mkdir -p "$ctx/target/release"
+    "$ENGINE" run --rm -v "$REPO_DIR":/src:ro -w /src \
+        -v ansible-e2e-cargo:/usr/local/cargo/registry -v ansible-e2e-target:/target \
+        -e CARGO_TARGET_DIR=/target rust:1-bookworm \
+        bash -euc "cargo build --release --locked --config profile.release.lto=false \
+            --config profile.release.codegen-units=16 >&2 && cat /target/release/ansible-operator" \
+        > "$ctx/target/release/ansible-operator"
+    test -s "$ctx/target/release/ansible-operator" || die "the operator build produced no binary"
+    chmod +x "$ctx/target/release/ansible-operator"
+    cp Containerfile "$ctx/"
+    "$ENGINE" build -q -t ansible-operator:e2e -f "$ctx/Containerfile" "$ctx" > /dev/null
+    rm -rf "$ctx"
+    load_into_nodes ansible-operator:e2e
+    stage_done
+}
+
+install_operator() {
+    stage "operator"
+    kubectl create namespace ansible-system --dry-run=client -o yaml | kubectl apply -f -
+    # The chart creates a Role in every enrolled namespace, so they must exist first. They are
+    # created here and not by Chainsaw, which deletes a namespace it created at the end of a test:
+    # the operator's Role would go with it.
+    local ns
+    for ns in $(sed -n 's/^watchNamespaces: \[\(.*\)\]/\1/p' e2e/values.yaml | tr ',' ' '); do
+        kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f -
+    done
+    # The proxy pods are hostPID and root, so the operator's namespace needs `privileged`.
+    kubectl label namespace ansible-system pod-security.kubernetes.io/enforce=privileged --overwrite
+    local proxy=()
+    if [[ "${E2E_PROXY_IMAGE:-}" == local ]]; then
+        "$ENGINE" build -q -t ansible-operator-sshd:e2e -f Containerfile.sshd . > /dev/null
+        load_into_nodes ansible-operator-sshd:e2e
+        proxy=(--set "managedSsh.proxyImage.repository=${PREFIX}ansible-operator-sshd"
+               --set "managedSsh.proxyImage.tag=e2e")
+    fi
+    helm upgrade --install ansible-operator chart -n ansible-system -f e2e/values.yaml \
+        --set image.repository="${PREFIX}ansible-operator" --set image.tag=e2e \
+        --set image.pullPolicy=Never ${proxy[@]+"${proxy[@]}"} --wait --timeout 3m
+    if $operator_only; then
+        # The tag does not change between builds, so Helm sees nothing to roll: restart it.
+        kubectl rollout restart deployment/ansible-operator -n ansible-system
+    fi
+    kubectl rollout status deployment/ansible-operator -n ansible-system --timeout=3m
+    stage_done
+}
+
+if $operator_only; then
+    kubectl get nodes > /dev/null 2>&1 \
+        || die "no cluster $CLUSTER: run e2e/bin/up first"
+    build_operator_image
+    install_operator
+    exit 0
+fi
+
+stage "node image (the pinned kindest/node plus python3)"
+"$ENGINE" build -q -t "$NODE_IMAGE" -f e2e/node/Containerfile \
+    --build-arg "NODE_IMAGE=$KIND_NODE_IMAGE" e2e/node > /dev/null
+stage_done
+
+stage "cluster"
+if kind get clusters | grep -qx "$CLUSTER"; then
+    echo "cluster $CLUSTER exists"
+else
+    kind create cluster --config e2e/kind.yaml --image "$PREFIX$NODE_IMAGE" --wait 120s
+fi
+stage_done
+
+stage "python3 on a node (Ansible runs its modules with the target's)"
+"$E2E_DIR/bin/node-exec" "$CLUSTER-worker" python3 -c 'import json, tempfile, hashlib' \
+    || die "this cluster was created from a node image without python3: run e2e/bin/down, then again"
+stage_done
+
+build_operator_image
+
+stage "playbook image (pulled once on the host, then loaded: the nodes never reach for Docker Hub)"
+"$ENGINE" pull -q "$PLAYBOOK_IMAGE" > /dev/null
+load_into_nodes "$PLAYBOOK_IMAGE"
+stage_done
+
+install_operator
+echo
+echo "ready: run the tests with e2e/bin/test"

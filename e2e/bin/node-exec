@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Run a command inside a kind node: `node-exec <node> <command...>`. The one place the tests touch
+# the container engine, so supporting another engine means changing bin/lib.sh and nothing else.
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+node="$1"; shift
+exec "$ENGINE" exec "$node" "$@"

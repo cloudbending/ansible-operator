@@ -1,0 +1,14 @@
+# Grants the test's own namespace both workers. A NodeAccessPolicy is cluster-scoped, so it is named
+# after the namespace (Chainsaw's `$namespace`): suites do not share one, and Chainsaw removes it
+# when the test ends.
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: NodeAccessPolicy
+metadata:
+  name: ($namespace)
+spec:
+  namespaceSelector:
+    matchLabels:
+      kubernetes.io/metadata.name: ($namespace)
+  nodeSelector:
+    matchExpressions:
+      - { key: node-role.kubernetes.io/control-plane, operator: DoesNotExist }

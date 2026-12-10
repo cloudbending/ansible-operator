@@ -86,6 +86,12 @@ both. Prose, not field tables; relative links with mdBook slug anchors; new page
   lists the other recipes.
 - Rust unit tests live in `#[cfg(test)] mod tests` in each file; prefer extracting a small pure
   function over testing through `reconcile()`.
+- End-to-end tests (`e2e/`, kind + Chainsaw) are **not** part of `just check`: they need a
+  container engine and several minutes. `just e2e-up` once, then `just e2e` (or
+  `e2e/bin/test --include-test-regex <name>`); `just e2e-reload` after changing operator code.
+  Read `e2e/README.md` before adding a test, and add one for any behaviour only a real cluster can
+  show. CI runs them in the `e2e` job of `build-test-push.yml`, against the image that workflow
+  built and, once they pass, publishes.
 - `tests/python/` is stdlib `unittest` with no dependencies; keep it that way.
 - Clippy stays clean; the only allowed exception is `too_many_arguments` on `ensure_proxy_infra`.
 - After changing a `CustomResource` type: `just crds` (all five CRDs), then `just generate-crds`.
