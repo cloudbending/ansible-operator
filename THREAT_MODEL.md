@@ -375,7 +375,14 @@ Secret mounted for a run is visible to the whole run's pod, because the pod has 
   namespace boundary `secretRef` already sits inside — the operator can read every Secret in an
   enrolled namespace either way, and a `secretRef` can name any of them — but a selector is a
   standing grant where a `secretRef` is a single name, so restrict Secret writes in enrolled
-  namespaces (§6) and keep them dedicated to Ansible operations.
+  namespaces (§6) and keep them dedicated to Ansible operations. The binding is decided from the
+  `List` a run is prepared from, but the pod mounts each Secret by name and the kubelet refreshes it
+  for the whole run. A Secret re-annotated to another host, or recreated under the same name for
+  one, between preparation and the end of the run therefore delivers that host's data under the
+  original host's directory, and a write landing mid-run can be read half old, half new across
+  tasks. Neither crosses the namespace boundary (the same writer could put any data into the bound
+  Secret directly); producers are told to name Secrets after their host and to update each in one
+  write. A run-scoped snapshot or a digest check in the pod would close both.
 - *Severity:* **Low** — same namespace boundary as `secretRef`.
 
 ### Denial of service

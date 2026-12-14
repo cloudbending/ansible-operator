@@ -197,6 +197,21 @@ finished one. A Secret with no keys at all counts as not produced yet, and its h
 with no Secret. One that is created with some keys and extended afterwards causes one run with
 partial data, followed by a second run of that host once the data changes.
 
+**Update** a Secret in one write as well, with every key that belongs together, such as a
+certificate, its private key and the CA chain. The files are mounted live and the kubelet refreshes
+them while the run is in progress, so a run can see a later write. Ansible reads each file when the
+task that uses it runs, so a change landing between two tasks can leave the node with the old
+certificate and the new key. A data change is also what starts the host's run, so a producer that
+writes the certificate and the key in two updates starts a run with the first write and lands the
+second inside it. Tools that write the whole Secret at once, such as cert-manager, are not affected.
+
+**Name** each Secret after its host, and never reuse a Secret's name for a different host. The
+operator decides which host a Secret belongs to from its annotation when it prepares a run, but the
+run's pod mounts the Secret by name. A Secret that is re-annotated, or deleted and recreated under
+the same name for another host, while a run is starting or in progress delivers the other host's
+data under the original host's directory. To move data to another host, create a new Secret under a
+new name and delete the old one.
+
 A Node that is deleted and re-registered under the same name is treated as a new machine and runs
 again (see [Scheduling and modes](./scheduling-and-modes.md#drift-detection)), and it is handed
 whatever Secret is bound to that name. Where the data is specific to the machine, replace the Secret

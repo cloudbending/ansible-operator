@@ -201,6 +201,15 @@ What it does not do: everything mounted is visible to the whole run's pod, and t
 what reaches which node. Treat a playbook that handles per-host Secrets as able to read all those of
 the hosts it targets.
 
+Nor does it pin a run to the Secrets it was prepared from. The pod mounts each bound Secret by name,
+and the kubelet keeps the files current for the whole run. A Secret that is re-annotated to another
+host, or deleted and recreated under the same name for one, while a run is starting or in progress
+hands that host's data to the original host. This needs nothing beyond the Secret write access that
+can already change the data directly, so it is a producer mistake rather than an escalation. The
+producer rules in [What a producer has to
+do](../running-playbooks/variables-and-files.md#what-a-producer-has-to-do) avoid it: name each
+Secret after its host and update it in one write.
+
 ## The playbook pod's Kubernetes access
 
 The pod that runs `ansible-playbook` carries **no** Kubernetes API token unless the plan asks for
