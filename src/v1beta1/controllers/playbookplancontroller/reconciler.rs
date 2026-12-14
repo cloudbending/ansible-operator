@@ -1247,7 +1247,13 @@ async fn reconcile(
     // cannot express a deletion. Best effort: the rows are already gone from this tick's copy, and
     // the final write leaves the server's untouched rather than restoring them, so a failure here
     // only leaves them for the next idle tick to find again.
-    let departed = departed_hosts::prune_departed_hosts(&context.nodes, &mut resource_status);
+    // Judged against the clamped inventory, not `eligibleHosts`: a host held back for its
+    // `hostSecrets` Secret is still in the inventory and keeps its record.
+    let departed = departed_hosts::prune_departed_hosts(
+        &context.nodes,
+        &host_secrets::hosts_of(&target_groups),
+        &mut resource_status,
+    );
     if !departed.is_empty() {
         match api
             .patch_status(

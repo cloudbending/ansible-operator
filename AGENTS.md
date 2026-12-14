@@ -58,7 +58,8 @@ Each is explained at the code it names; read that before changing it.
 - `hostSecrets` contents never enter the execution hash: per-host digests live in `HostStatus`
   (`filesDigest`, `lastAppliedFilesDigest`) and `Play` (`hostFileDigests`).
 - Waiting and problem `hostSecrets` hosts are filtered from `status.eligibleHosts` only, never from
-  the resolved groups, which feed the hash, `provides` labels and `rebuild_prepared_inputs`.
+  the resolved groups, which feed the hash, `provides` labels, `rebuild_prepared_inputs` and
+  `departed_hosts::prune_departed_hosts` (else a waiting `StaticInventory` host loses its record).
 - `preparation_fingerprint` covers `(host, entry, secret name, keys)` for the run's hosts, because
   the Job blueprint names the Secrets; it moves on none of that for a plan without `hostSecrets`
   (pinned).
