@@ -42,6 +42,15 @@ The guide has two chapters, one for each audience:
 > generated API reference (`cargo doc`) or the CRD schemas the operator emits with
 > `ansible-operator crds`.
 
+## Scale and non-goals
+
+The operator is designed for smaller clusters, up to a few dozen nodes. Several hundred nodes are a
+**non-goal**. Much of what a run does is done once per targeted host: a Lease, a managed-SSH proxy
+pod on the Node, an entry in the Job's inventory and in the plan's status and, with
+[`hostSecrets`](./running-playbooks/variables-and-files.md#per-host-secrets), a mounted Secret. All
+of it grows with the number of hosts, and none of it is designed for a fleet of that size, so a
+larger cluster may run into limits that the operator does not guard against.
+
 ## Example
 
 Patch every worker node nightly:

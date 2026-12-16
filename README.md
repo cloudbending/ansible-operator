@@ -67,6 +67,11 @@ the `Play` as bounded run history.
 \* Image volumes are a comparatively new Kubernetes feature and are not yet supported by every
 container runtime.
 
+## Limits and non-goals
+
+- The operator is designed for smaller clusters, up to a few dozen nodes, not for several hundred.
+  See [Scale and non-goals](https://cloudbending.github.io/ansible-operator/introduction.html#scale-and-non-goals).
+
 ## Example
 
 ```yaml
