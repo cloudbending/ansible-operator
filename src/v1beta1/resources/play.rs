@@ -115,7 +115,7 @@ pub struct PlaySpec {
     ///
     /// Absent for a plan without `hostSecrets`, so existing records and the `self == oldSelf` rule
     /// are unaffected.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_file_digests: Option<BTreeMap<String, String>>,
 
     /// Start of the schedule slot consumed by this run. Unscheduled runs leave this absent. Keeping
@@ -343,6 +343,10 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec.host_file_digests, None);
+
+        // Nor is it written back as `null`: the key is simply absent.
+        let written = serde_json::to_value(&spec).unwrap();
+        assert!(written.get("hostFileDigests").is_none(), "{written}");
     }
 
     #[test]
