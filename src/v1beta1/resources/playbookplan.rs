@@ -562,9 +562,9 @@ pub struct PlaybookPlanStatus {
     pub conditions: Vec<PlaybookPlanCondition>,
     pub hosts_status: Option<BTreeMap<String, HostStatus>>,
     /// Per `hostSecrets` entry, the hosts and Secrets that could not be bound, and only those.
-    /// Absent while every host of every entry has exactly one Secret. Sorted by entry name; each
-    /// list is sorted and shows at most the first 20 names, the `HostSecretsWaiting` condition
-    /// carrying the full counts.
+    /// Absent while every host of every entry has exactly one Secret and none is left over. Sorted
+    /// by entry name; each list is sorted and shows at most the first 20 names, the
+    /// `HostSecretsWaiting` condition carrying the full counts.
     ///
     /// A list rather than a map keyed by entry, because the plan status is written as a JSON merge
     /// patch: a list is replaced whole, so an entry that is resolved simply drops out, where a map

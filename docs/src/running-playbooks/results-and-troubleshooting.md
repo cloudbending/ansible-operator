@@ -116,11 +116,15 @@ printer columns:
   to: `.status.eligibleHosts` is what says which hosts it actually has.
 - **`HostSecretsWaiting`** — only on a plan with a
   [`hostSecrets`](./variables-and-files.md#per-host-secrets) entry. `True`/`HostsWaiting` means a
-  host has no Secret yet, or a Secret cannot be used (no host annotation, or two Secrets for one
-  host, or a host name unusable as a directory); the message gives the counts per entry. `False`/
-  `AllHostsBound` means every targeted host has exactly one Secret in every entry. Which hosts and
-  Secrets are meant is in `.status.files`, capped at the first 20 names per list. It describes the
-  Secrets, not the plan's health, so it does not turn `Ready` false by itself.
+  host is held back: it has no Secret yet, or two Secrets name it, or its name is unusable as a
+  directory; the message gives the counts per entry. `False`/`AllHostsBound` means every targeted
+  host has exactly one Secret in every entry. A Secret that is bound to no host (it has no host
+  annotation, or names a host that is not targeted, is denied by a `NodeAccessPolicy` or has left
+  the inventory) holds nothing back, so it does not turn the condition `True`; it is counted in the
+  message of the `False` condition and named in `.status.files`, which can therefore be present
+  while the condition is `False`. Which hosts and Secrets are meant is in `.status.files`, capped at
+  the first 20 names per list. It describes the Secrets, not the plan's health, so it does not turn
+  `Ready` false by itself.
 - **`Running`** — the operator has identified this run's own Job in a non-terminal state
   (`JobRunning`). It is set in the same reconcile that creates the Job (a run adopted during recovery
   picks it up on the next tick), and re-asserted on every tick that observes it unfinished, so it

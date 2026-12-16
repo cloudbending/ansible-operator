@@ -187,8 +187,10 @@ kubectl get playbookplan web -n my-team \
   -o jsonpath='{.status.conditions[?(@.type=="HostSecretsWaiting")].message}'
 ```
 
-When every host of every entry has exactly one Secret, `status.files` is absent and the condition is
-`False`. A plan without a `hostSecrets` entry has neither.
+When every host of every entry has exactly one Secret and no Secret is left over, `status.files` is
+absent and the condition is `False`. A Secret bound to no host holds no host back, so it leaves the
+condition `False` and only adds a hint to its message; it is still listed in `status.files`. A plan
+without a `hostSecrets` entry has neither.
 
 #### What a producer has to do
 

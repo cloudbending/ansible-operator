@@ -369,10 +369,14 @@ pub fn set_dependencies_waiting_condition(
 ///
 /// Absent on a plan with no `hostSecrets` entry, for the reason `DependenciesWaiting` is: a condition
 /// answering a question the plan does not pose is noise on every object that does not have the
-/// problem. `True` means at least one host or Secret needs attention, and the message says how many
-/// per entry. It is not a summary clause: `append_dependency_summary_clause` relies on being the
-/// only thing appended to the summary, and the printer column already has the all-hosts-waiting
-/// case.
+/// problem. `True` means at least one *host* is held back (waiting, named by several Secrets, or
+/// unusable as a path), and the message says how many per entry. It is not a summary clause:
+/// `append_dependency_summary_clause` relies on being the only thing appended to the summary, and
+/// the printer column already has the all-hosts-waiting case.
+///
+/// A Secret bound to no host does not make it `True`: nothing waits for it, and a condition named
+/// "waiting" that is true while nothing waits would send people looking for a host that is fine. It
+/// stays findable in `status.files` and, with its count, in the message of the `False` condition.
 pub fn set_host_secrets_waiting_condition(
     status: &mut PlaybookPlanStatus,
     bindings: Option<&HostSecretBindings>,
@@ -384,13 +388,14 @@ pub fn set_host_secrets_waiting_condition(
         return;
     };
 
-    let problems: Vec<String> = bindings
+    // One clause per entry that has something to say, and whether any of it holds a host back.
+    let mut held_back = false;
+    let clauses: Vec<String> = bindings
         .entries()
         .iter()
         .filter_map(|entry| {
-            let counts = [
+            let hosts_held_back = [
                 (entry.waiting.len(), "host(s) waiting for their Secret"),
-                (entry.unbound_secrets.len(), "Secret(s) bound to no host"),
                 (
                     entry.conflicting_hosts.len(),
                     "host(s) named by several Secrets",
@@ -400,8 +405,11 @@ pub fn set_host_secrets_waiting_condition(
                     "host(s) with a name unusable as a path",
                 ),
             ];
+            held_back |= hosts_held_back.iter().any(|(count, _)| *count > 0);
+            let counts = hosts_held_back
+                .into_iter()
+                .chain([(entry.unbound_secrets.len(), "Secret(s) bound to no host")]);
             let parts: Vec<String> = counts
-                .iter()
                 .filter(|(count, _)| *count > 0)
                 .map(|(count, what)| format!("{count} {what}"))
                 .collect();
@@ -409,22 +417,26 @@ pub fn set_host_secrets_waiting_condition(
         })
         .collect();
 
-    let condition = if problems.is_empty() {
-        PlaybookPlanCondition {
-            type_: "HostSecretsWaiting".into(),
-            status: "False".into(),
-            reason: Some("AllHostsBound".into()),
-            message: Some(
-                "every targeted host has exactly one Secret for each hostSecrets entry".into(),
-            ),
-            last_transition_time: Some(chrono::Local::now().fixed_offset()),
-        }
-    } else {
+    let condition = if held_back {
         PlaybookPlanCondition {
             type_: "HostSecretsWaiting".into(),
             status: "True".into(),
             reason: Some("HostsWaiting".into()),
-            message: Some(problems.join("; ")),
+            message: Some(clauses.join("; ")),
+            last_transition_time: Some(chrono::Local::now().fixed_offset()),
+        }
+    } else {
+        let mut message =
+            String::from("every targeted host has exactly one Secret for each hostSecrets entry");
+        for clause in &clauses {
+            message.push_str("; ");
+            message.push_str(clause);
+        }
+        PlaybookPlanCondition {
+            type_: "HostSecretsWaiting".into(),
+            status: "False".into(),
+            reason: Some("AllHostsBound".into()),
+            message: Some(message),
             last_transition_time: Some(chrono::Local::now().fixed_offset()),
         }
     };
@@ -2601,6 +2613,33 @@ mod tests {
         let condition = find(&status).unwrap();
         assert_eq!(condition.status, "False");
         assert_eq!(condition.reason.as_deref(), Some("AllHostsBound"));
+
+        // A Secret bound to no host holds nothing back: still `False`, with the count as a hint.
+        set_host_secrets_waiting_condition(
+            &mut status,
+            Some(&bindings_with("nodeconf", &[], &["loose"], &["a", "b"])),
+        );
+        let condition = find(&status).unwrap();
+        assert_eq!(condition.status, "False");
+        assert_eq!(condition.reason.as_deref(), Some("AllHostsBound"));
+        assert_eq!(
+            condition.message.as_deref(),
+            Some(
+                "every targeted host has exactly one Secret for each hostSecrets entry; \
+                 files 'nodeconf': 1 Secret(s) bound to no host"
+            )
+        );
+
+        set_host_secrets_waiting_condition(
+            &mut status,
+            Some(&bindings_with("nodeconf", &[], &[], &["a", "b"])),
+        );
+        let condition = find(&status).unwrap();
+        assert_eq!(condition.status, "False");
+        assert_eq!(
+            condition.message.as_deref(),
+            Some("every targeted host has exactly one Secret for each hostSecrets entry")
+        );
 
         // Settled: an identical tick leaves the transition time alone, so the status patch is empty.
         let settled = find(&status).unwrap().last_transition_time;
