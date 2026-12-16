@@ -316,8 +316,10 @@ jobs:
       contents: read
       packages: write
       # This is used to complete the identity challenge
-      # with sigstore/fulcio when signing release tags.
+      # with sigstore/fulcio when signing release tags and attesting the build.
       id-token: write
+      # Stores the build provenance attestation.
+      attestations: write
 
     steps:
       - name: Download the image
@@ -376,6 +378,18 @@ jobs:
           done <<< "$TAGS"
           test -n "$digest"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      # The image is built into an archive and pushed with `docker push`, which attaches no
+      # provenance (a `docker/build-push-action` build that pushes by itself would). Attest the
+      # pushed digest instead, so the published bytes are the tested ones and still say where they
+      # were built. Verify with:
+      #   gh attestation verify oci://ghcr.io/<repository>:<tag> --owner <owner>
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
 
       # Sign the resulting Docker image digest but only for tags.
       # This will only write to the public Rekor transparency log when the Docker
