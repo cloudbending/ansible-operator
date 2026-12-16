@@ -1,5 +1,6 @@
-# Chainsaw settings for the e2e suite. Run through `just e2e` (not yet written), which puts
-# e2e/bin on PATH: the tests call `node-exec` by name.
+# Chainsaw settings for the e2e suite. Run it through `just e2e` (or `e2e/bin/test`), which passes
+# this file and puts e2e/bin on PATH: the tests call `reset-nodes`, `wait-until`, `node-runs` and
+# `node-exec` by name.
 apiVersion: chainsaw.kyverno.io/v1alpha2
 kind: Configuration
 metadata:

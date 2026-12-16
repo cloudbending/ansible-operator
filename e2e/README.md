@@ -69,18 +69,6 @@ export CONTAINER_CONNECTION=<rootful connection>   # podman system connection li
 export KIND_EXPERIMENTAL_PROVIDER=podman
 ```
 
-In the agent sandbox the `sandbox-vm` helper does this (the first `up` downloads the VM image from
-`quay.io`):
-
-```sh
-sandbox-vm up
-eval "$(sandbox-vm env)"
-e2e/bin/up && e2e/bin/test && e2e/bin/down
-sandbox-vm down
-```
-
-Do not export the variables globally in the sandbox: its local Podman cannot start containers.
-
 ## Running the tests
 
 ```sh
