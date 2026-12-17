@@ -1,6 +1,8 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ssh_key::{Algorithm, PrivateKey, PublicKey, certificate, rand_core::OsRng};
+use ssh_key::{
+    Algorithm, PrivateKey, PublicKey, certificate, getrandom::SysRng, rand_core::UnwrapErr,
+};
 
 #[derive(thiserror::Error, Debug)]
 pub enum CaError {
@@ -23,7 +25,7 @@ impl CertificateAuthority {
     /// Generates a brand-new in-memory CA keypair. The private key lives only for the lifetime of
     /// the operator process — it is never written out, so nothing can reload the same CA later.
     pub fn generate() -> Result<Self, CaError> {
-        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let key = PrivateKey::random(&mut UnwrapErr(SysRng), Algorithm::Ed25519)?;
         Ok(Self { key })
     }
 
@@ -84,7 +86,7 @@ impl CertificateAuthority {
         let valid_before = now + validity.as_secs();
 
         let mut builder = certificate::Builder::new_with_random_nonce(
-            &mut OsRng,
+            &mut UnwrapErr(SysRng),
             subject_public_key,
             now,
             valid_before,
@@ -103,7 +105,10 @@ impl CertificateAuthority {
 /// client identity). The operator always generates these itself — never the pod — so it never
 /// has to wait for the pod to report a key back before rendering the workspace secret.
 pub fn generate_ephemeral_keypair() -> Result<PrivateKey, CaError> {
-    Ok(PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?)
+    Ok(PrivateKey::random(
+        &mut UnwrapErr(SysRng),
+        Algorithm::Ed25519,
+    )?)
 }
 
 #[cfg(test)]
