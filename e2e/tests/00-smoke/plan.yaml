@@ -1,0 +1,22 @@
+# A plan without hostSecrets: the harness's own test. If this fails the cluster setup is broken,
+# not the feature.
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: smoke
+spec:
+  image: docker.io/serversideup/ansible-core:2.18
+  mode: OneShot
+  inventoryRefs:
+    - clusterInventory: workers
+  template:
+    playbook: |
+      - hosts: all
+        tasks:
+          - ansible.builtin.file: { path: /etc/e2e, state: directory, mode: "0755" }
+          - ansible.builtin.copy:
+              content: "smoke\n"
+              dest: /etc/e2e/smoke
+              mode: "0600"
+          - ansible.builtin.shell: echo run >> /etc/e2e/runs
+            changed_when: true

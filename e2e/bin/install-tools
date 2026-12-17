@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Install the pinned kind and Chainsaw (versions.env), each checked against its sha256, into a
+# directory on your PATH: `e2e/bin/install-tools [dir]`, by default ~/.local/bin. CI runs this too, so
+# the two never drift. Linux on x86-64 only, because only those checksums are pinned; anywhere else
+# install the versions named in versions.env yourself.
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+[[ "$(uname -s)-$(uname -m)" == Linux-x86_64 ]] \
+    || die "only linux/amd64 is covered by the pinned checksums: install kind $KIND_VERSION and Chainsaw $CHAINSAW_VERSION by hand"
+require_tools curl sha256sum tar
+
+dir="${1:-$HOME/.local/bin}"
+mkdir -p "$dir"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+curl -sSfL -o "$tmp/kind" "https://kind.sigs.k8s.io/dl/$KIND_VERSION/kind-linux-amd64"
+echo "$KIND_SHA256  $tmp/kind" | sha256sum --check --quiet
+install -m 0755 "$tmp/kind" "$dir/kind"
+
+curl -sSfL -o "$tmp/chainsaw.tar.gz" \
+    "https://github.com/kyverno/chainsaw/releases/download/$CHAINSAW_VERSION/chainsaw_linux_amd64.tar.gz"
+echo "$CHAINSAW_SHA256  $tmp/chainsaw.tar.gz" | sha256sum --check --quiet
+tar -xzf "$tmp/chainsaw.tar.gz" -C "$tmp" chainsaw
+install -m 0755 "$tmp/chainsaw" "$dir/chainsaw"
+
+echo "installed kind $KIND_VERSION and chainsaw $CHAINSAW_VERSION into $dir"
+case ":$PATH:" in *":$dir:"*) ;; *) echo "note: $dir is not on your PATH" ;; esac

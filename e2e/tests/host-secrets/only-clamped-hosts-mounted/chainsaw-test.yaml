@@ -1,0 +1,49 @@
+# A run mounts only the Secrets of the hosts it may reach: the NodeAccessPolicy clamp comes first
+# (INV-3b, INV-10).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: only-clamped-hosts-mounted
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets-clamped
+  steps:
+    - name: Secrets exist for a node the namespace may not reach
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                phase: Succeeded
+                files:
+                  - name: nodeconf
+                    # worker2's Secret names a host this plan may not reach, so it is bound to
+                    # nothing.
+                    unboundSecrets: [conf-worker2]
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+        - script:
+            content: |
+              set -eu
+              # The Job names the reachable host's Secret and not the other one: a Secret of a host
+              # outside the clamp never reaches the pod.
+              names="$(kubectl get jobs -n "$NAMESPACE" -o jsonpath='{.items[*].spec.template.spec.volumes[*].projected.sources[*].secret.name}')"
+              echo "mounted Secrets: $names"
+              echo "$names" | grep -qw conf-worker
+              if echo "$names" | grep -qw conf-worker2; then echo "must not be mounted: conf-worker2" >&2; exit 1; fi
+              # ... and the other host was never reached nor recorded.
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+              test "$(node-runs ansible-e2e-worker)" -eq 1
+              test -z "$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath='{.status.hostsStatus.ansible-e2e-worker2}')"
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

@@ -118,7 +118,9 @@ use crate::{
         controllers::reconcile_error::ReconcileError,
         labels,
         playbookplancontroller::{
-            execution_evaluator::ExecutionHash, managed_ssh, paths, workspace,
+            execution_evaluator::ExecutionHash,
+            host_secrets::{self, HostSecretBindings},
+            managed_ssh, paths, workspace,
         },
     },
 };
@@ -133,6 +135,14 @@ use crate::{
 /// with. Anything time- or environment-dependent leaking in here would make a resumed run create a
 /// Job that differs from the one it committed to.
 ///
+/// `host_secrets` is one of those inputs: the plan's `hostSecrets` entries resolved to the Secrets of
+/// this tick. What goes into the Job is **only the Secrets of the hosts in `target_groups`** — the
+/// groups the caller has just re-authorized — never everything the bindings hold, and never anything
+/// read back from a record (INV-3b, INV-10). The preparation fingerprint covers the bound Secret
+/// names and key sets of exactly those hosts, which is what lets a resumed run rebuild this volume
+/// from live bindings and still be byte-identical to the one it committed to. It is `None` for a
+/// plan with no `hostSecrets` entry; a plan that has one and gets `None` is a bug and is refused.
+///
 /// **Ordering is load-bearing:** this function *replaces* `spec.template.metadata` wholesale (see
 /// the pod-template labels below), so it must always run **before** `correlate_job_to_play`.
 /// Reversing the two would silently drop the Play UID annotation from the pod template, and
@@ -145,6 +155,7 @@ pub fn create_job_blueprint(
     target_groups: &[ResolvedInventoryGroup],
     object: &PlaybookPlan,
     deadlines: JobDeadlines,
+    host_secrets: Option<&HostSecretBindings>,
 ) -> Result<batch::v1::Job, ReconcileError> {
     let pb_name = object
         .metadata
@@ -181,6 +192,7 @@ pub fn create_job_blueprint(
         configure_job_for_ssh(&mut job, object, &ssh_configs);
     }
 
+    configure_job_for_host_secrets(&mut job, object, target_groups, host_secrets)?;
     configure_job_for_callback_plugin(&mut job);
     configure_job_for_node_affinity(&mut job, &managed_ssh_node_names(target_groups));
 
@@ -618,6 +630,75 @@ fn create_job_skeleton(
     Ok(job)
 }
 
+/// Mounts one projected volume per `hostSecrets` entry, at `files/<entry>` like every other file
+/// entry, holding the Secrets of this run's hosts only (see [`create_job_blueprint`]).
+///
+/// Only the playbook container mounts them. The collections installer needs no host's data, and
+/// leaving it out keeps the data in one container.
+///
+/// A plan with entries but no bindings, or bindings that lack an entry, is refused as a failed
+/// precondition rather than launched without the volume: the playbook would then run against a
+/// directory that is not there, on hosts that were promised data.
+fn configure_job_for_host_secrets(
+    job: &mut Job,
+    plan: &v1beta1::PlaybookPlan,
+    target_groups: &[ResolvedInventoryGroup],
+    bindings: Option<&HostSecretBindings>,
+) -> Result<(), ReconcileError> {
+    let entries = host_secret_entry_names(plan);
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let missing = ReconcileError::PreconditionFailed(
+        "a plan with hostSecrets entries needs their bindings to build its Job",
+    );
+    let bindings = bindings.ok_or(missing)?;
+
+    let hosts = host_secrets::hosts_of(target_groups);
+    let mode = secret_file_mode(plan);
+
+    let pod = job
+        .spec
+        .as_mut()
+        .and_then(|spec| spec.template.spec.as_mut())
+        .expect("the skeleton always has a pod spec");
+    for entry in entries {
+        let entry_bindings = bindings
+            .entry(entry)
+            .ok_or(ReconcileError::PreconditionFailed(
+                "a hostSecrets entry has no bindings to build its Job from",
+            ))?;
+        let volume = host_secrets::projected_volume(entry, entry_bindings, &hosts, mode);
+        pod.containers
+            .iter_mut()
+            .find(|container| container.name == ANSIBLE_CONTAINER_NAME)
+            .expect("the skeleton always has the playbook container")
+            .volume_mounts
+            .get_or_insert_default()
+            .push(kcore::v1::VolumeMount {
+                name: volume.name.clone(),
+                mount_path: format!("{}/files/{entry}", paths::WORKSPACE_MOUNT_PATH),
+                ..Default::default()
+            });
+        pod.volumes.get_or_insert_default().push(volume);
+    }
+    Ok(())
+}
+
+/// The names of a plan's `hostSecrets` entries, in the order the plan lists them.
+pub(super) fn host_secret_entry_names(plan: &PlaybookPlan) -> Vec<&str> {
+    plan.spec
+        .template
+        .files
+        .iter()
+        .flatten()
+        .filter_map(|source| match source {
+            FilesSource::HostSecrets { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn has_managed_ssh_group(groups: &[ResolvedInventoryGroup]) -> bool {
     groups
         .iter()
@@ -896,7 +977,9 @@ pub fn extract_secret_names_for_files(pp: &PlaybookPlan) -> impl Iterator<Item =
         .into_iter()
         .flat_map(|files| {
             files.iter().filter_map(|v| match v {
-                FilesSource::Other { .. } => None,
+                // `hostSecrets` Secrets never enter the execution hash: each host has its own
+                // digest, so one host's data changing cannot re-apply the playbook everywhere.
+                FilesSource::Other { .. } | FilesSource::HostSecrets { .. } => None,
                 FilesSource::Secret { secret_ref, .. } => Some(&secret_ref.name),
             })
         })
@@ -910,18 +993,27 @@ pub fn extract_secret_names_for_files(pp: &PlaybookPlan) -> impl Iterator<Item =
 /// the currently targeted Kubernetes version supports. This can fail if the user tries
 /// to use a volume kind that does not exist, hence each item in the Iterator has its
 /// own Result.
+///
+/// **`hostSecrets` entries are skipped**: their volume is not a function of the plan alone but of
+/// the Secrets bound this tick, so it is built in [`create_job_blueprint`]. A caller that pairs the
+/// result with the plan's entries must skip them the same way, or every entry after one is read
+/// against the wrong volume (see `reconciler::validate_file_entries`).
 pub(super) fn extract_file_volumes(
     pp: &PlaybookPlan,
 ) -> impl Iterator<Item = Result<(String, Volume), serde_json::Error>> {
     let files = pp.spec.template.files.as_ref();
 
-    files.into_iter().flatten().map(|source| {
-        let (entry_name, value) = file_volume_value(source)?;
-        Ok((
-            entry_name.to_owned(),
-            serde_json::from_value::<Volume>(value)?,
-        ))
-    })
+    files
+        .into_iter()
+        .flatten()
+        .filter(|source| !matches!(source, FilesSource::HostSecrets { .. }))
+        .map(|source| {
+            let (entry_name, value) = file_volume_value(source)?;
+            Ok((
+                entry_name.to_owned(),
+                serde_json::from_value::<Volume>(value)?,
+            ))
+        })
 }
 
 fn file_volume_value(source: &FilesSource) -> Result<(&str, serde_json::Value), serde_json::Error> {
@@ -950,6 +1042,13 @@ fn file_volume_value(source: &FilesSource) -> Result<(&str, serde_json::Value), 
             );
 
             (name.as_str(), volume)
+        }
+        // Never reached through `extract_file_volumes`, which skips these. Kept as an error rather
+        // than a panic or an `unreachable!`, so a caller that does reach it fails the one plan.
+        FilesSource::HostSecrets { .. } => {
+            return Err(serde::ser::Error::custom(
+                "a hostSecrets entry has no volume of its own until it is bound to Secrets",
+            ));
         }
     };
     Ok((entry_name, value))
@@ -1141,7 +1240,7 @@ const VOLUME_ID_LENGTH: usize = 10;
 /// `kubectl describe pod` see which Secret a volume belongs to. The names the user actually chose
 /// stay where they are visible and where they are contracts: in `secretName`, and in the mount paths
 /// under `vars/` and `files/`.
-fn volume_name(prefix: &str, source: &str) -> String {
+pub(super) fn volume_name(prefix: &str, source: &str) -> String {
     let mut hasher = twox_hash::XxHash3_64::new();
     source.hash(&mut hasher);
     let id = utils::generate_id_with_length(hasher.finish(), VOLUME_ID_LENGTH);
@@ -1314,13 +1413,14 @@ spec:
         pp.metadata.uid = Some("plan-uid".into());
         let hash = crate::v1beta1::controllers::playbookplancontroller::execution_evaluator::calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let pod_spec = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES)
-            .unwrap()
-            .spec
-            .unwrap()
-            .template
-            .spec
-            .unwrap();
+        let pod_spec =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None)
+                .unwrap()
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
 
         let workspace_volume = pod_spec
             .volumes
@@ -1379,13 +1479,14 @@ spec:
         pp.metadata.uid = Some("plan-uid".into());
         let hash = crate::v1beta1::controllers::playbookplancontroller::execution_evaluator::calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let pod_spec = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES)
-            .unwrap()
-            .spec
-            .unwrap()
-            .template
-            .spec
-            .unwrap();
+        let pod_spec =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None)
+                .unwrap()
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
 
         let mounted: Vec<&str> = pod_spec
             .volumes
@@ -1623,11 +1724,11 @@ spec:
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
 
         let run_1 =
-            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None).unwrap();
         let run_2 =
-            super::create_job_blueprint(&hash, 2, "run-2", &[], &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 2, "run-2", &[], &pp, TEST_DEADLINES, None).unwrap();
         let run_1_again =
-            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None).unwrap();
 
         let name_1 = run_1.name().unwrap().to_string();
         let name_2 = run_2.name().unwrap().to_string();
@@ -1661,6 +1762,7 @@ spec:
             &[],
             &minimal_plan(),
             TEST_DEADLINES,
+            None,
         )
         .unwrap();
         super::correlate_job_to_play(&mut job, "play-uid");
@@ -1708,6 +1810,7 @@ spec:
                 &[],
                 &plan,
                 deadlines,
+                None,
             )
             .unwrap()
             .spec
@@ -1770,7 +1873,8 @@ spec:
         }];
 
         let job =
-            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES, None)
+                .unwrap();
         let node_affinity = job
             .spec
             .unwrap()
@@ -1837,7 +1941,8 @@ spec:
         }];
 
         let job =
-            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES, None)
+                .unwrap();
         let pod_spec = job.spec.unwrap().template.spec.unwrap();
         let init_containers = pod_spec.init_containers.unwrap();
 
@@ -1903,8 +2008,9 @@ spec:
             variables: None,
         }];
         let policies = |pp: &PlaybookPlan| {
-            let job = super::create_job_blueprint(&hash, 1, "run-1", &groups, pp, TEST_DEADLINES)
-                .unwrap();
+            let job =
+                super::create_job_blueprint(&hash, 1, "run-1", &groups, pp, TEST_DEADLINES, None)
+                    .unwrap();
             let pod_spec = job.spec.unwrap().template.spec.unwrap();
             pod_spec
                 .init_containers
@@ -1936,7 +2042,8 @@ spec:
         let pp = minimal_plan();
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let job = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES).unwrap();
+        let job =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None).unwrap();
         let init_containers = job.spec.unwrap().template.spec.unwrap().init_containers;
 
         assert!(
@@ -1953,7 +2060,7 @@ spec:
 
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
         let ttl = |plan: &PlaybookPlan| {
-            super::create_job_blueprint(&hash, 1, "run-1", &[], plan, TEST_DEADLINES)
+            super::create_job_blueprint(&hash, 1, "run-1", &[], plan, TEST_DEADLINES, None)
                 .unwrap()
                 .spec
                 .unwrap()
@@ -2003,7 +2110,8 @@ spec:
         }];
 
         let job =
-            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES).unwrap();
+            super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES, None)
+                .unwrap();
         assert!(
             job.spec.unwrap().template.spec.unwrap().affinity.is_none(),
             "StaticInventory hosts aren't cluster nodes, so nothing constrains placement"
@@ -2018,13 +2126,14 @@ spec:
         assert!(pp.spec.service_account_name.is_none());
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let pod_spec = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES)
-            .unwrap()
-            .spec
-            .unwrap()
-            .template
-            .spec
-            .unwrap();
+        let pod_spec =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None)
+                .unwrap()
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
 
         assert_eq!(pod_spec.service_account_name, None);
         // Fail-closed: without a ServiceAccount named, the pod carries no API token.
@@ -2039,13 +2148,14 @@ spec:
         pp.spec.service_account_name = Some("playbook-sa".into());
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let pod_spec = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES)
-            .unwrap()
-            .spec
-            .unwrap()
-            .template
-            .spec
-            .unwrap();
+        let pod_spec =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None)
+                .unwrap()
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
 
         assert_eq!(pod_spec.service_account_name, Some("playbook-sa".into()));
         assert_eq!(pod_spec.automount_service_account_token, Some(true));
@@ -2064,13 +2174,14 @@ spec:
         });
         let hash = calculate_execution_hash("- hosts: all", std::iter::empty());
 
-        let pod_spec = super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES)
-            .unwrap()
-            .spec
-            .unwrap()
-            .template
-            .spec
-            .unwrap();
+        let pod_spec =
+            super::create_job_blueprint(&hash, 1, "run-1", &[], &pp, TEST_DEADLINES, None)
+                .unwrap()
+                .spec
+                .unwrap()
+                .template
+                .spec
+                .unwrap();
 
         assert_eq!(
             pod_spec.containers[0]
@@ -2136,7 +2247,7 @@ spec:
             }]);
             pp.spec.security_context = context.map(security_context);
             let pod_spec =
-                super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES)
+                super::create_job_blueprint(&hash, 1, "run-1", &groups, &pp, TEST_DEADLINES, None)
                     .unwrap()
                     .spec
                     .unwrap()
@@ -2421,5 +2532,229 @@ spec:
             let name = super::job_name(plan_name, "plan-uid", &hash, u32::MAX);
             assert!(is_dns_label(&name), "job name {name:?} is not a DNS label");
         }
+    }
+
+    // ---- hostSecrets -------------------------------------------------------------------------
+
+    use crate::v1beta1::{
+        ResolvedHosts, ResolvedInventoryGroup,
+        controllers::playbookplancontroller::host_secrets::{self, HostSecretBindings},
+    };
+    use k8s_openapi::{ByteString, api::core::v1::Secret};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn host_secrets_plan(extra: &str) -> PlaybookPlan {
+        let yaml = format!(
+            r#"
+apiVersion: ansible.cloudbending.dev/v1beta1
+kind: PlaybookPlan
+metadata:
+  name: an-example
+  namespace: default
+spec:
+  image: some-image
+  mode: OneShot
+  inventoryRefs: []
+{extra}
+  template:
+    files:
+      - name: nodeconf
+        hostSecrets:
+          selector:
+            matchLabels:
+              part-of: node-config
+    playbook: |
+      - hosts: all
+        "#
+        );
+        let mut plan = serde_saphyr::from_str::<PlaybookPlan>(&yaml).unwrap();
+        plan.metadata.uid = Some("plan-uid".into());
+        plan
+    }
+
+    fn group(hosts: &[&str]) -> ResolvedInventoryGroup {
+        ResolvedInventoryGroup::ManagedSsh {
+            hosts: ResolvedHosts {
+                name: "nodes".into(),
+                hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                ..Default::default()
+            },
+            tolerations: None,
+            variables: None,
+        }
+    }
+
+    fn bindings_for(hosts: &[&str]) -> HostSecretBindings {
+        let secrets: Vec<Secret> = hosts
+            .iter()
+            .map(|host| Secret {
+                metadata: kube::core::ObjectMeta {
+                    name: Some(format!("{host}-config")),
+                    annotations: Some(BTreeMap::from([(
+                        labels::HOST_SECRET_ANNOTATION.to_string(),
+                        host.to_string(),
+                    )])),
+                    ..Default::default()
+                },
+                data: Some(BTreeMap::from([(
+                    "token".to_string(),
+                    ByteString(b"x".to_vec()),
+                )])),
+                ..Default::default()
+            })
+            .collect();
+        HostSecretBindings::new(vec![host_secrets::bind_host_secrets(
+            "nodeconf",
+            &secrets,
+            &hosts.iter().map(|h| h.to_string()).collect(),
+        )])
+    }
+
+    fn blueprint(
+        plan: &PlaybookPlan,
+        groups: &[ResolvedInventoryGroup],
+        bindings: Option<&HostSecretBindings>,
+    ) -> Result<
+        k8s_openapi::api::batch::v1::Job,
+        crate::v1beta1::controllers::reconcile_error::ReconcileError,
+    > {
+        let hash = crate::v1beta1::controllers::playbookplancontroller::execution_evaluator::calculate_execution_hash("- hosts: all", std::iter::empty());
+        super::create_job_blueprint(&hash, 1, "run-1", groups, plan, TEST_DEADLINES, bindings)
+    }
+
+    fn pod(job: &k8s_openapi::api::batch::v1::Job) -> &k8s_openapi::api::core::v1::PodSpec {
+        job.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+    }
+
+    /// INV-3b / INV-10: the volume is built from the groups the run was re-authorized for, however
+    /// many hosts the bindings hold. A host the run does not reach must not have its Secret in the
+    /// run's pod, which is root on nothing it was cleared for.
+    #[test]
+    fn the_volume_holds_only_the_runs_hosts_even_when_the_bindings_hold_more() {
+        let plan = host_secrets_plan("");
+        let bindings = bindings_for(&["a", "b", "c"]);
+
+        let job = blueprint(&plan, &[group(&["a", "b"])], Some(&bindings)).unwrap();
+        let volume = pod(&job)
+            .volumes
+            .iter()
+            .flatten()
+            .find(|volume| volume.name == super::volume_name("files", "nodeconf"))
+            .expect("the entry's volume");
+        let mounted: Vec<&str> = volume
+            .projected
+            .as_ref()
+            .unwrap()
+            .sources
+            .iter()
+            .flatten()
+            .filter_map(|source| source.secret.as_ref())
+            .map(|secret| secret.name.as_str())
+            .collect();
+
+        assert_eq!(mounted, vec!["a-config", "b-config"]);
+    }
+
+    #[test]
+    fn the_entry_is_mounted_under_files_in_the_playbook_container_only() {
+        let plan = host_secrets_plan("");
+        let mut plan_with_requirements = plan.clone();
+        plan_with_requirements.spec.template.requirements = Some("collections: []".into());
+
+        let job = blueprint(
+            &plan_with_requirements,
+            &[group(&["a"])],
+            Some(&bindings_for(&["a"])),
+        )
+        .unwrap();
+        let pod = pod(&job);
+        let volume_name = super::volume_name("files", "nodeconf");
+        let mount_path = format!("{}/files/nodeconf", paths::WORKSPACE_MOUNT_PATH);
+
+        let playbook = pod
+            .containers
+            .iter()
+            .find(|container| container.name == super::ANSIBLE_CONTAINER_NAME)
+            .unwrap();
+        assert!(
+            playbook
+                .volume_mounts
+                .iter()
+                .flatten()
+                .any(|mount| mount.name == volume_name && mount.mount_path == mount_path)
+        );
+
+        assert!(
+            pod.init_containers.iter().flatten().all(|container| {
+                container
+                    .volume_mounts
+                    .iter()
+                    .flatten()
+                    .all(|mount| mount.name != volume_name)
+            }),
+            "the collections installer needs no host's data"
+        );
+    }
+
+    #[test]
+    fn the_files_are_readable_by_root_only_unless_the_plan_runs_as_non_root() {
+        let mode_of = |plan: &PlaybookPlan| {
+            let job = blueprint(plan, &[group(&["a"])], Some(&bindings_for(&["a"]))).unwrap();
+            pod(&job)
+                .volumes
+                .iter()
+                .flatten()
+                .find(|volume| volume.name == super::volume_name("files", "nodeconf"))
+                .and_then(|volume| volume.projected.as_ref())
+                .and_then(|projected| projected.default_mode)
+        };
+
+        assert_eq!(mode_of(&host_secrets_plan("")), Some(0o400));
+        assert_eq!(
+            mode_of(&host_secrets_plan(
+                "  securityContext:\n    runAsNonRoot: true"
+            )),
+            Some(0o444)
+        );
+    }
+
+    /// Launching without the volume would run a playbook against a directory that is not there, on
+    /// hosts that were promised data. It is a failed precondition, not a quiet omission.
+    #[test]
+    fn a_plan_with_entries_and_no_bindings_does_not_build_a_job() {
+        let plan = host_secrets_plan("");
+        assert!(matches!(
+            blueprint(&plan, &[group(&["a"])], None),
+            Err(
+                crate::v1beta1::controllers::reconcile_error::ReconcileError::PreconditionFailed(_)
+            )
+        ));
+
+        let other_entry = HostSecretBindings::new(vec![host_secrets::bind_host_secrets(
+            "another",
+            &[],
+            &BTreeSet::new(),
+        )]);
+        assert!(matches!(
+            blueprint(&plan, &[group(&["a"])], Some(&other_entry)),
+            Err(
+                crate::v1beta1::controllers::reconcile_error::ReconcileError::PreconditionFailed(_)
+            )
+        ));
+    }
+
+    /// A plan without `hostSecrets` entries builds the Job it built before the feature, whatever it
+    /// is handed: the bindings are not an input to it.
+    #[test]
+    fn a_plan_without_entries_builds_the_same_job_whatever_bindings_it_is_handed() {
+        let mut plan = host_secrets_plan("");
+        plan.spec.template.files = None;
+        let groups = [group(&["a"])];
+
+        let none = serde_json::to_value(blueprint(&plan, &groups, None).unwrap()).unwrap();
+        let some =
+            serde_json::to_value(blueprint(&plan, &groups, Some(&bindings_for(&["a"]))).unwrap())
+                .unwrap();
+        assert_eq!(none, some);
     }
 }

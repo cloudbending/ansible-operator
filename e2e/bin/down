@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Delete the kind cluster. `--cache` also drops the build caches (Cargo registry and target
+# volumes).
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_tools "$ENGINE" kind
+kind delete cluster --name "$CLUSTER"
+if [[ "${1:-}" == --cache ]]; then
+    "$ENGINE" volume rm ansible-e2e-cargo ansible-e2e-target || true
+fi

@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Run the Chainsaw tests against the e2e cluster; extra arguments go to `chainsaw test`:
+#
+#   e2e/bin/test                                     everything
+#   e2e/bin/test --include-test-regex 'wait-then'    one test
+#   e2e/bin/test --report-format JUNIT-TEST --report-path e2e/report
+#
+# Always the e2e cluster's context: the tests create cluster-scoped objects (NodeAccessPolicy) and
+# must never run against whatever cluster the shell happens to point at.
+set -euo pipefail
+# shellcheck source=lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+require_tools kubectl chainsaw "$ENGINE"
+kubectl get nodes > /dev/null 2>&1 \
+    || die "cluster $CLUSTER is not running: start it with e2e/bin/up"
+# The tests call `node-exec` by name.
+PATH="$E2E_DIR/bin:$PATH"
+cd "$REPO_DIR"
+exec chainsaw test e2e/tests --config e2e/.chainsaw.yaml --kube-context "$CONTEXT" "$@"

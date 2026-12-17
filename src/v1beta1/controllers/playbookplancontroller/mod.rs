@@ -1,6 +1,7 @@
 mod callback_output;
 mod departed_hosts;
 mod execution_evaluator;
+mod host_secrets;
 mod job_builder;
 mod locking;
 mod managed_ssh;

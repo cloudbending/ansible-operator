@@ -1,0 +1,65 @@
+# A host whose Secret does not exist yet waits instead of failing, and runs once it appears.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: wait-then-run
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: one host has its Secret
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                files:
+                  - name: nodeconf
+                    waitingHosts: [ansible-e2e-worker2]
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "True"
+        - script:
+            content: |
+              set -eu
+              test "$(node-exec ansible-e2e-worker cat /etc/e2e/app.conf)" = "token = worker"
+              # The waiting host was not touched, and no attempt was spent on it.
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
+    - name: the second Secret arrives
+      try:
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        # Not `phase: Succeeded`: a plan is Succeeded while a host still waits (documented), so it
+        # already is. What only the second run produces is this host's own result.
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                phase: Succeeded
+                hostsStatus:
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+                (conditions[?type == 'HostSecretsWaiting']):
+                  - status: "False"
+        - script:
+            content: |
+              set -eu
+              # The first host was not run again; the second ran once, with its own file.
+              test "$(node-runs ansible-e2e-worker)" -eq 1
+              test "$(node-runs ansible-e2e-worker2)" -eq 1
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/app.conf)" = "token = worker2"
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }

@@ -11,6 +11,12 @@
 //! - the host is **not in the plan's resolved inventory** any more, and
 //! - **no Node of that name exists.**
 //!
+//! "Resolved inventory" means the clamped target groups, **not** `status.eligibleHosts`. The two
+//! differ by the hosts held back for their `hostSecrets` Secret (waiting, conflicting, invalid):
+//! those are still in the inventory, only not runnable this tick. Judging from `eligibleHosts` would
+//! drop the record of every such `StaticInventory` host — it has no Node to protect it — so a Secret
+//! deleted and recreated with the same data would re-run the host instead of re-running nothing.
+//!
 //! The second is the important one. A host leaves the inventory for reasons that say nothing about
 //! the machine — a `NodeAccessPolicy` narrowed, a label edited, a selector rewritten — and in all of
 //! those the Node is still there. Pruning on absence from the inventory alone would drop the records
@@ -31,6 +37,8 @@
 //! the operator was down leaves no deletion to react to. This one is about *housekeeping*, and being
 //! late or conservative costs nothing but a stale row.
 
+use std::collections::BTreeSet;
+
 use k8s_openapi::api::core::v1::Node;
 use kube::runtime::reflector::{ObjectRef, Store};
 
@@ -43,29 +51,25 @@ use crate::v1beta1::PlaybookPlanStatus;
 /// held at the time and is going to write a result for each of them, so pruning one now would only
 /// have `apply_terminal_play_status` insert it again when the run drains — a delete and a re-add for
 /// no gain. Housekeeping can wait for an idle tick; nothing depends on it happening promptly.
-pub fn prune_departed_hosts(nodes: &Store<Node>, status: &mut PlaybookPlanStatus) -> Vec<String> {
+///
+/// `inventory_hosts` is every host of the clamped target groups, including those held back from
+/// `eligibleHosts` for their `hostSecrets` (see the module doc).
+pub fn prune_departed_hosts(
+    nodes: &Store<Node>,
+    inventory_hosts: &BTreeSet<String>,
+    status: &mut PlaybookPlanStatus,
+) -> Vec<String> {
     if status.active_run.is_some() {
         return Vec::new();
     }
 
-    let PlaybookPlanStatus {
-        hosts_status,
-        eligible_hosts,
-        ..
-    } = status;
-    let Some(hosts_status) = hosts_status.as_mut() else {
+    let Some(hosts_status) = status.hosts_status.as_mut() else {
         return Vec::new();
     };
 
-    let targeted: std::collections::HashSet<&str> = eligible_hosts
-        .iter()
-        .flat_map(|group| group.hosts.iter())
-        .map(String::as_str)
-        .collect();
-
     let departed: Vec<String> = hosts_status
         .keys()
-        .filter(|host| !targeted.contains(host.as_str()))
+        .filter(|host| !inventory_hosts.contains(host.as_str()))
         .filter(|host| nodes.get(&ObjectRef::new(host)).is_none())
         .cloned()
         .collect();
@@ -99,7 +103,7 @@ mod tests {
     use super::*;
     use crate::v1beta1::{ActiveRun, HostOutcome, HostStatus, ResolvedHosts};
     use kube::runtime::{reflector::store::Writer, watcher};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn node(name: &str) -> Node {
         Node {
@@ -148,6 +152,10 @@ mod tests {
         }
     }
 
+    fn inventory(hosts: &[&str]) -> BTreeSet<String> {
+        hosts.iter().map(|host| (*host).to_string()).collect()
+    }
+
     fn recorded_hosts(status: &PlaybookPlanStatus) -> Vec<String> {
         status
             .hosts_status
@@ -162,7 +170,11 @@ mod tests {
     fn a_host_that_left_the_inventory_and_the_cluster_is_pruned() {
         let mut status = status_with(&["node-w2"], &["node-w1", "node-w2"]);
 
-        let departed = prune_departed_hosts(&store(vec![node("node-w2")]), &mut status);
+        let departed = prune_departed_hosts(
+            &store(vec![node("node-w2")]),
+            &inventory(&["node-w2"]),
+            &mut status,
+        );
 
         assert_eq!(departed, vec!["node-w1".to_string()]);
         assert_eq!(recorded_hosts(&status), vec!["node-w2".to_string()]);
@@ -175,7 +187,8 @@ mod tests {
     fn a_host_clamped_out_of_the_inventory_keeps_its_record() {
         let mut status = status_with(&[], &["node-w1"]);
 
-        let departed = prune_departed_hosts(&store(vec![node("node-w1")]), &mut status);
+        let departed =
+            prune_departed_hosts(&store(vec![node("node-w1")]), &inventory(&[]), &mut status);
 
         assert!(departed.is_empty());
         assert_eq!(
@@ -189,13 +202,44 @@ mod tests {
     fn a_host_still_in_the_inventory_is_kept_even_without_a_node() {
         let mut status = status_with(&["web.example.com"], &["web.example.com"]);
 
-        let departed = prune_departed_hosts(&store(vec![]), &mut status);
+        let departed = prune_departed_hosts(
+            &store(vec![]),
+            &inventory(&["web.example.com"]),
+            &mut status,
+        );
 
         assert!(
             departed.is_empty(),
             "a StaticInventory host has no Node and is not departed for want of one"
         );
         assert_eq!(recorded_hosts(&status), vec!["web.example.com".to_string()]);
+    }
+
+    /// A `StaticInventory` host whose `hostSecrets` Secret is missing, conflicting or invalid is held
+    /// back from `eligibleHosts` but is still in the inventory. It has no Node, so judging from
+    /// `eligibleHosts` would drop its record, and a Secret deleted and recreated with the same data
+    /// would then re-run it — where the documented behaviour is that it re-runs nothing.
+    #[test]
+    fn a_host_held_back_for_its_secret_keeps_its_record() {
+        let mut status = status_with(
+            &["web-1.example.com"],
+            &["web-1.example.com", "web-2.example.com"],
+        );
+
+        let departed = prune_departed_hosts(
+            &store(vec![]),
+            &inventory(&["web-1.example.com", "web-2.example.com"]),
+            &mut status,
+        );
+
+        assert!(
+            departed.is_empty(),
+            "web-2 is waiting for its Secret, not gone"
+        );
+        assert_eq!(
+            status.hosts_status.unwrap()["web-2.example.com"].last_applied_hash,
+            "abc"
+        );
     }
 
     /// The run was launched against the hosts the inventory held then and will write a result for
@@ -215,7 +259,7 @@ mod tests {
             retry_generation: 0,
         });
 
-        let departed = prune_departed_hosts(&store(vec![]), &mut status);
+        let departed = prune_departed_hosts(&store(vec![]), &inventory(&["node-w2"]), &mut status);
 
         assert!(departed.is_empty());
         assert_eq!(
@@ -228,7 +272,7 @@ mod tests {
     fn a_plan_that_never_ran_has_nothing_to_prune() {
         let mut status = PlaybookPlanStatus::default();
 
-        assert!(prune_departed_hosts(&store(vec![]), &mut status).is_empty());
+        assert!(prune_departed_hosts(&store(vec![]), &inventory(&[]), &mut status).is_empty());
         assert!(status.hosts_status.is_none());
     }
 

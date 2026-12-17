@@ -90,6 +90,19 @@ spec:
               executionHash:
                 description: The execution hash the run applied — matches the backing Job's hash label.
                 type: string
+              hostFileDigests:
+                additionalProperties:
+                  type: string
+                description: |-
+                  For each targeted host, the digest of the `hostSecrets` data this run was prepared with.
+                  Folded into the host's `lastAppliedFilesDigest` when the run succeeds on it, which is why it
+                  is taken from the record and not from the data as it reads then: data that changed between
+                  preparation and pod start is not what was applied, so the host runs once more.
+
+                  Absent for a plan without `hostSecrets`, so existing records and the `self == oldSelf` rule
+                  are unaffected.
+                nullable: true
+                type: object
               inventory:
                 description: |-
                   The inventory this run targeted, preserving the groups the user designed (each group's name

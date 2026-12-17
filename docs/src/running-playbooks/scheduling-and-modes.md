@@ -125,12 +125,15 @@ reflects the latest inputs.
 
 ### `OneShot` (default)
 
-Converge to a goal state and then stop. Only **out-of-date** hosts run; once every host has succeeded
-on the current playbook and inputs, the plan settles into `Succeeded` and stops — it does **not** keep
-re-running on the schedule. A run that fails is tried again a bounded number of times (see
-[Retries](#retries)); once that budget is spent the plan settles into `Failed` and stops the same way.
-Either way it wakes again only when the inputs change (see drift detection below). Good for "make it so": apply a configuration
-or a one-time migration and confirm every host got it.
+Converge to a goal state and then stop. Only **out-of-date** hosts run; once every host has
+succeeded on the current playbook and inputs, the plan settles into `Succeeded` and stops — it does
+**not** keep re-running on the schedule. A run that fails is tried again a bounded number of times
+(see [Retries](#retries)); once that budget is spent the plan settles into `Failed` and stops the
+same way. Either way it wakes again only when the inputs change (see drift detection below). Hosts
+[waiting for a per-host Secret](./variables-and-files.md#hosts-that-wait) are not outstanding: a
+plan whose other hosts all succeeded settles into `Succeeded`, and the waiting host runs alone when
+its Secret turns up. Good for "make it so": apply a configuration or a one-time migration and
+confirm every host got it.
 
 ### `Recurring`
 
@@ -217,6 +220,29 @@ of the whole plan, so it re-runs every host of the plan, not only the one that m
 `spec.provides` to a plan that has none does the same, and also starts labelling the cluster Nodes
 the plan converges with that version.
 
+### Data in per-host Secrets
+
+The contents of [`hostSecrets`](./variables-and-files.md#per-host-secrets) Secrets are **not** part
+of the execution hash. One host's Secret changing must not make every host out of date, so each
+host carries a digest of its own data instead (`.status.hostsStatus.<host>.filesDigest`, next to the
+`lastAppliedFilesDigest` of the last successful run), and what a changed digest does depends on the
+mode:
+
+- **`OneShot`** treats a host whose data moved as out of date, and runs it at once, alone. A new
+  Secret for a host that was waiting is the same thing: that host runs, and no other does.
+- **`Recurring`** ignores digests, as it ignores the hash: every host runs on every tick anyway, so
+  new data is applied at the next tick.
+- A **scheduled `OneShot`** plan applies the change in the next window once the current one has been
+  used, exactly as it does for a changed Secret under `secretRef`.
+
+Deleting a Secret re-runs nothing, since there is no new data to apply; the host waits for a
+replacement, and a replacement with different data re-runs it. A rename that leaves the data alone
+re-runs nothing either, and a content-only change does not change which Secrets a pending run would
+mount.
+
+Adding a `hostSecrets` entry to a plan that has already converged re-runs every host once, because
+each host now has files it never had. Removing the entry re-runs none.
+
 ### What wakes a plan
 
 A plan is re-evaluated whenever one of the things it is built from changes, and otherwise on a
@@ -226,6 +252,7 @@ timer. The watched inputs are:
 |---|---|
 | The `PlaybookPlan` itself | at once |
 | A Secret it names in `variables` or `files` | at once |
+| A Secret a `hostSecrets` selector matches, or one bound to a host the plan has applied files to | at once |
 | A `ClusterInventory` or `StaticInventory` it names — including the Nodes a `ClusterInventory` resolves to | at once |
 | A `NodeAccessPolicy` (which may change [which Nodes the namespace may target](../cluster-operators/node-access-policies.md)) | at once |
 | A Node it is still waiting on becoming `Ready` | at once — for a scheduled plan, only while its tick's window is open |
@@ -400,6 +427,12 @@ What the budget covers depends on the mode, because what counts as "the same pie
   setting `maxAttempts` above `1`, set `startingDeadlineSeconds` long enough to cover the expected
   duration of earlier attempts and reconciliation between them; otherwise the plan waits for the
   next tick with its unused tries.
+
+A change in a host's [`hostSecrets`](./variables-and-files.md#per-host-secrets) data is new work
+under the budget that is current, like a Node joining: it spends from it and does not reset it. A
+`OneShot` plan whose budget is spent therefore also holds back a newly bound host until an edit, a
+[retry request](#asking-a-failed-plan-to-try-again) or a raised `maxAttempts` brings the budget
+back. A host still waiting for its Secret uses no attempt at all.
 
 A run that never got as far as its Job — one given up because the plan was edited, suspended, missed
 its window, or lost a host lock — is not a failed try, but it does consume a run number. If the same

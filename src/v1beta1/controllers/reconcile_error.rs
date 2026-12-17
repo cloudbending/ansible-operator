@@ -97,6 +97,13 @@ pub enum ReconcileError {
     #[error("Referenced Secret {name:?} does not exist")]
     SecretNotFound { name: String },
 
+    /// Listing the Secrets a `hostSecrets` selector picks failed. Kept apart from
+    /// [`ReconcileError::KubeError`] because it is an input read like `SecretNotFound` and is
+    /// classified with them (transient, so an unlaunched run is held rather than given up), and
+    /// because the message should say which read it was.
+    #[error("could not list the Secrets a hostSecrets selector picks: {0}")]
+    HostSecretsUnavailable(#[source] kube::Error),
+
     #[error("spec.template.files entry {name:?} is not usable: {reason}")]
     InvalidFileEntry { name: String, reason: &'static str },
 

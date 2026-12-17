@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# `wait-until <seconds> '<shell condition>'`: re-evaluate the condition every two seconds until it
+# succeeds, or fail after the time is up. For what Chainsaw's assertions cannot see, such as a file
+# on a node. Run with bin/ on PATH, so the condition can call node-runs and node-exec.
+set -euo pipefail
+deadline=$((SECONDS + $1))
+until bash -c "$2"; do
+    if ((SECONDS >= deadline)); then
+        echo "timed out after $1 s waiting for: $2" >&2
+        exit 1
+    fi
+    sleep 2
+done

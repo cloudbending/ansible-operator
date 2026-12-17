@@ -1652,6 +1652,7 @@ mod tests {
             &[],
             &plan,
             job_builder::TEST_DEADLINES,
+            None,
         )
         .unwrap();
         let job_pod_labels = job

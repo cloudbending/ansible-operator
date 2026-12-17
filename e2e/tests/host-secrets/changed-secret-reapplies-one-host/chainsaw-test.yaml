@@ -1,0 +1,69 @@
+# Rewriting one host's Secret runs the playbook on that host alone, without moving the plan's hash.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: changed-secret-reapplies-one-host
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: both hosts converge
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: ../../../common/secret-worker2.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                phase: Succeeded
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+                  ansible-e2e-worker2: { lastOutcome: Succeeded }
+        - script:
+            # The hash before the change, kept for the comparison afterwards.
+            content: |
+              set -eu
+              kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath='{.status.currentHash}' \
+                > "${TMPDIR:-/tmp}/e2e-$NAMESPACE-hash"
+              test -s "${TMPDIR:-/tmp}/e2e-$NAMESPACE-hash"
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
+    - name: one Secret changes
+      try:
+        - apply: { file: secret-worker-v2.yaml }
+        - script:
+            # Done when the changed host ran again and its run was recorded as applied. The record
+            # is
+            # written after the whole run finished, so by then a wrongly re-run second host would
+            # have run too.
+            content: |
+              set -eu
+              wait-until 240 '
+                test "$(node-runs ansible-e2e-worker)" -eq 2 &&
+                d="$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath="{.status.hostsStatus.ansible-e2e-worker.lastAppliedFilesDigest}")" &&
+                test -n "$d" &&
+                test "$d" = "$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath="{.status.hostsStatus.ansible-e2e-worker.filesDigest}")"
+              '
+        - script:
+            content: |
+              set -eu
+              test "$(node-exec ansible-e2e-worker cat /etc/e2e/app.conf)" = "token = worker-v2"
+              # The other host neither re-ran nor changed.
+              test "$(node-runs ansible-e2e-worker2)" -eq 1
+              test "$(node-exec ansible-e2e-worker2 cat /etc/e2e/app.conf)" = "token = worker2"
+              # Secret contents never enter the execution hash.
+              test "$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath='{.status.currentHash}')" \
+                = "$(cat "${TMPDIR:-/tmp}/e2e-$NAMESPACE-hash")"
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
+      finally:
+        - script: { content: 'rm -f "${TMPDIR:-/tmp}/e2e-$NAMESPACE-hash"' }

@@ -1,0 +1,45 @@
+# A Secret in the operator's label domain is never a hostSecrets candidate, even when the selector
+# matches it (INV-10).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: operator-owned-secrets-ignored
+spec:
+  # Fixed, because the operator only serves enrolled namespaces (e2e/values.yaml), and created by
+  # bin/up so that Chainsaw does not delete it, and the operator's Role with it, afterwards.
+  namespace: e2e-host-secrets
+  steps:
+    - name: the only Secret for worker2 is a decoy
+      try:
+        - script: { content: reset-nodes }
+        - apply: { file: ../../../common/inventory.yaml }
+        - apply: { file: ../../../common/policy.yaml }
+        - apply: { file: ../../../common/secret-worker.yaml }
+        - apply: { file: secret-worker2-decoy.yaml }
+        - apply: { file: ../../../common/plan.yaml }
+        - assert:
+            resource:
+              apiVersion: ansible.cloudbending.dev/v1beta1
+              kind: PlaybookPlan
+              metadata: { name: host-secrets }
+              status:
+                files:
+                  - name: nodeconf
+                    # Filtered out before binding: as far as the operator is concerned worker2
+                    # has no Secret.
+                    waitingHosts: [ansible-e2e-worker2]
+                hostsStatus:
+                  ansible-e2e-worker: { lastOutcome: Succeeded }
+        - script:
+            content: |
+              set -eu
+              test "$(node-runs ansible-e2e-worker2)" -eq 0
+              # ... and the decoy is not even reported as an unbound Secret: it was never a
+              # candidate.
+              test -z "$(kubectl get playbookplan host-secrets -n "$NAMESPACE" -o jsonpath='{.status.files[0].unboundSecrets[*]}')"
+              names="$(kubectl get jobs -n "$NAMESPACE" -o jsonpath='{.items[*].spec.template.spec.volumes[*].projected.sources[*].secret.name}')"
+              echo "mounted Secrets: $names"
+              if echo "$names" | grep -qw conf-worker2-decoy; then echo "must not be mounted: conf-worker2-decoy" >&2; exit 1; fi
+      catch:
+        - describe: { apiVersion: ansible.cloudbending.dev/v1beta1, kind: PlaybookPlan }
+        - podLogs: { namespace: ansible-system, selector: "app.kubernetes.io/name=ansible-operator", tail: 150 }
