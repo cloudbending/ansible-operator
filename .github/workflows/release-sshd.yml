@@ -133,7 +133,7 @@ jobs:
           sed -i -E "s|^proxy_image = .*|proxy_image = \"${REF}\"|" config.example.toml
 
       - name: Open pin PR
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
         with:
           branch: chore/pin-sshd-${{ needs.build.outputs.version }}
           title: "chore: pin managed-ssh proxy image to ${{ needs.build.outputs.version }}"
