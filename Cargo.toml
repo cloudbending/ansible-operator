@@ -41,7 +41,7 @@ flate2 = "1.1.10"
 [dev-dependencies]
 # Container-backed integration tests (see managed_ssh::container_tests). #[ignore]d by default;
 # require a running Docker/Podman API socket and an `ssh` client binary on the runner.
-testcontainers = "0.28"
+testcontainers = "0.29"
 tempfile = "3"
 
 [profile.release]
